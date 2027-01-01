@@ -475,6 +475,7 @@ fn strptime_result(data_string: &Value, format: &Value, vm: &mut VM<'_>) -> RunR
     if let Some(weekday) = parsed.weekday {
         fields.weekday = i64::from(weekday.to_monday_zero_offset());
     }
+    fields.yearday = i64::from(parsed.day_of_year);
     fields.second = i64::from(parsed.second);
     Ok(struct_time_value(&fields, vm))
 }

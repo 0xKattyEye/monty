@@ -435,3 +435,57 @@ assert datetime.datetime.strptime('2024-03-01 060', '%Y-%m-%d %j') == datetime.d
 assert datetime.datetime.strptime('2023 366', '%Y %j') == datetime.datetime(2024, 1, 1)
 assert datetime.datetime.strptime('2024 366', '%Y %j') == datetime.datetime(2024, 12, 31)
 assert datetime.datetime.strptime('2023 W01 1 010', '%Y W%W %w %j') == datetime.datetime(2023, 1, 10)
+
+# === strptime %W/%U week 0 wraps back into the previous year and week 52/53 runs into the next ===
+for _text, _format, _expected in [
+    ('2020 00 1', '%Y %W %w', datetime.datetime(2019, 12, 30)),
+    ('2020 00 2', '%Y %W %w', datetime.datetime(2019, 12, 31)),
+    ('2020 00 Mon', '%Y %W %a', datetime.datetime(2019, 12, 30)),
+    ('2020 00 7', '%Y %W %u', datetime.datetime(2020, 1, 5)),
+    ('2020 53 1', '%Y %W %w', datetime.datetime(2021, 1, 4)),
+    ('2020 53 0', '%Y %W %w', datetime.datetime(2021, 1, 10)),
+    ('2020 53 Monday', '%Y %W %A', datetime.datetime(2021, 1, 4)),
+    ('2020 00 0', '%Y %U %w', datetime.datetime(2019, 12, 29)),
+    ('2020 00 1', '%Y %U %w', datetime.datetime(2019, 12, 30)),
+    ('2020 00 Sun', '%Y %U %a', datetime.datetime(2019, 12, 29)),
+    ('2020 00 7', '%Y %U %u', datetime.datetime(2019, 12, 29)),
+    ('2020 53 0', '%Y %U %w', datetime.datetime(2021, 1, 3)),
+    ('2019 52 6', '%Y %W %w', datetime.datetime(2020, 1, 4)),
+    ('2019 52 0', '%Y %W %w', datetime.datetime(2020, 1, 5)),
+    ('2019 53 1', '%Y %W %w', datetime.datetime(2020, 1, 6)),
+    ('2019 52 6', '%Y %U %w', datetime.datetime(2020, 1, 4)),
+    ('2021 00 1', '%Y %W %w', datetime.datetime(2020, 12, 28)),
+    ('2021 00 0', '%Y %U %w', datetime.datetime(2020, 12, 27)),
+    ('2022 00 1', '%Y %W %w', datetime.datetime(2021, 12, 27)),
+    ('2022 00 0', '%Y %U %w', datetime.datetime(2021, 12, 26)),
+    ('2023 00 1', '%Y %W %w', datetime.datetime(2022, 12, 26)),
+    ('2024 00 1', '%Y %W %w', datetime.datetime(2024, 1, 1)),
+    ('2024 00 0', '%Y %U %w', datetime.datetime(2023, 12, 31)),
+    ('2024 53 0', '%Y %U %w', datetime.datetime(2025, 1, 5)),
+    ('00 0', '%U %w', datetime.datetime(1899, 12, 31)),
+    ('01 1', '%W %w', datetime.datetime(1900, 1, 1)),
+    # %W/%U take precedence over %d, and when both appear the later directive wins.
+    ('2020 00 5 1', '%Y %W %d %w', datetime.datetime(2019, 12, 30)),
+    ('2020 01 00 1', '%Y %W %U %w', datetime.datetime(2019, 12, 30)),
+    ('2020 00 01 1', '%Y %U %W %w', datetime.datetime(2020, 1, 6)),
+    # Without a weekday, %W/%U are ignored and month/day win.
+    ('2020 00 5', '%Y %W %d', datetime.datetime(2020, 1, 5)),
+    ('2020 00 5', '%Y %U %d', datetime.datetime(2020, 1, 5)),
+    # Year 1 boundary: week 0 can land on 0001-01-01 without underflowing.
+    ('0001 00 1', '%Y %W %w', datetime.datetime(1, 1, 1)),
+    ('0001 00 0', '%Y %W %w', datetime.datetime(1, 1, 7)),
+]:
+    assert datetime.datetime.strptime(_text, _format) == _expected
+
+for _text, _format, _bad_year in [
+    ('0001 00 0', '%Y %U %w', '0'),
+    ('9999 366', '%Y %j', '10000'),
+    ('9999 52 0', '%Y %W %w', '10000'),
+    ('9999 53 1', '%Y %W %w', '10000'),
+    ('9999 53 0', '%Y %U %w', '10000'),
+]:
+    try:
+        datetime.datetime.strptime(_text, _format)
+        assert False, f'expected ValueError for {_text!r}'
+    except ValueError as exc:
+        assert str(exc) == f'year must be in 1..9999, not {_bad_year}'

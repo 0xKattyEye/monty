@@ -19,6 +19,9 @@ pub(crate) struct ParsedTime {
     pub wall: CivilDateTime,
     /// Weekday supplied by a format directive, if any.
     pub weekday: Option<Weekday>,
+    /// 1-based day of the year, matching CPython's `tm_yday` even when `%j` or
+    /// `%W`/`%U` crosses a year boundary.
+    pub day_of_year: i16,
     pub second: i8,
     pub offset_seconds: Option<i32>,
 }
@@ -69,9 +72,12 @@ pub(crate) fn parse(input: &str, format: &str, policy: &OsPolicy, tracker: &Reso
     )
     .expect("parser validates clock components");
     let weekday = parsed.weekday();
+    let prefer_monday_week = matched.format.rfind("%W") > matched.format.rfind("%U");
+    let (wall_date, day_of_year) = parsed_date(parsed, prefer_monday_week).ok_or_else(mismatch)??;
     Ok(ParsedTime {
-        wall: parsed_date(parsed).ok_or_else(mismatch)??.to_datetime(time),
+        wall: wall_date.to_datetime(time),
         weekday,
+        day_of_year,
         second,
         offset_seconds: matched.offset_seconds,
     })
@@ -406,30 +412,104 @@ fn format_mismatch(input: &str, format: &str) -> RunError {
 }
 
 /// Supplies missing date fields without masking ordinal or week dates.
-/// As in CPython, `%j` wins over month and day and counts on past the year's end.
-fn parsed_date(mut parsed: BrokenDownTime) -> Option<RunResult<CivilDate>> {
-    let year = parsed.year().unwrap_or(1900);
-    let has_week_date = parsed.iso_week_year().is_some()
-        || (parsed.weekday().is_some()
-            && (parsed.sunday_based_week().is_some() || parsed.monday_based_week().is_some()));
+/// As in CPython, `%j` wins over `%W`/`%U` and month/day and counts on past the
+/// year's end, and `%W`/`%U` week 0 or week 52/53 wrap across adjacent years.
+fn parsed_date(mut parsed: BrokenDownTime, prefer_monday_week: bool) -> Option<RunResult<(CivilDate, i16)>> {
+    let mut year = parsed.year().unwrap_or(1900);
     if let Some(day) = parsed.day_of_year() {
-        let first = CivilDate::new(year, 1, 1).ok()?;
-        Some(Ok(first.checked_add(Span::new().days(day - 1)).ok()?))
-    } else if has_week_date {
-        parsed.set_year(Some(year)).ok()?;
-        Some(Ok(parsed.to_date().ok()?))
-    } else {
-        Some(
-            // drop-lint: ignore call std::result::Result<types::date::Date, exception_private::RunError> --
-            // TODO: triage
-            date::from_ymd(
-                i32::from(year),
-                i32::from(parsed.month().unwrap_or(1)),
-                i32::from(parsed.day().unwrap_or(1)),
-            )
-            .map(|date| date.0),
-        )
+        return julian_date(year, i64::from(day));
     }
+    if let Some(weekday) = parsed.weekday() {
+        // In CPython's `_strptime`, `%W`/`%U` take precedence over month/day (and
+        // over `%G`/`%V`), and when both appear the later directive in the format wins.
+        let week_spec = if prefer_monday_week {
+            parsed
+                .monday_based_week()
+                .map(|week| (week, true))
+                .or_else(|| parsed.sunday_based_week().map(|week| (week, false)))
+        } else {
+            parsed
+                .sunday_based_week()
+                .map(|week| (week, false))
+                .or_else(|| parsed.monday_based_week().map(|week| (week, true)))
+        };
+        if let Some((week, week_starts_mon)) = week_spec {
+            let mut julian = julian_from_u_or_w(year, week, weekday, week_starts_mon);
+            if julian <= 0 {
+                year -= 1;
+                if year < 1 {
+                    return Some(Err(date::year_out_of_range(year)));
+                }
+                let yday = CivilDate::new(year, 1, 1).ok()?.days_in_year();
+                julian += i64::from(yday);
+            }
+            return julian_date(year, julian);
+        }
+    }
+    if parsed.iso_week_year().is_some() {
+        parsed.set_year(Some(year)).ok()?;
+        let wall_date = parsed.to_date().ok()?;
+        return Some(Ok((wall_date, wall_date.day_of_year())));
+    }
+    Some(
+        date::from_ymd(
+            i32::from(year),
+            i32::from(parsed.month().unwrap_or(1)),
+            i32::from(parsed.day().unwrap_or(1)),
+        )
+        .map(|date| (date.0, date.0.day_of_year())),
+    )
+}
+
+/// Computes CPython's `_calc_julian_from_U_or_W` day-of-year for `%U`/`%W`.
+///
+/// Week 0 can produce a non-positive day when the weekday falls before Jan 1
+/// of `year`; callers wrap that into `year - 1`.
+fn julian_from_u_or_w(year: i16, week: i8, weekday: Weekday, week_starts_mon: bool) -> i64 {
+    let jan1_weekday = CivilDate::new(year, 1, 1)
+        .expect("jiff supports any i16 year")
+        .weekday();
+    let (jan1_offset, day_offset) = if week_starts_mon {
+        (
+            i64::from(jan1_weekday.to_monday_zero_offset()),
+            i64::from(weekday.to_monday_zero_offset()),
+        )
+    } else {
+        (
+            i64::from(jan1_weekday.to_sunday_zero_offset()),
+            i64::from(weekday.to_sunday_zero_offset()),
+        )
+    };
+    let week_0_length = (7 - jan1_offset) % 7;
+    if week == 0 {
+        1 + day_offset - jan1_offset
+    } else {
+        1 + week_0_length + 7 * (i64::from(week) - 1) + day_offset
+    }
+}
+
+/// Resolves `(year, julian)` into a civil `Date`, keeping `julian` for `tm_yday`.
+fn julian_date(year: i16, julian: i64) -> Option<RunResult<(CivilDate, i16)>> {
+    let first = match date::from_ymd(i32::from(year), 1, 1) {
+        Ok(first) => first.0,
+        Err(err) => return Some(Err(err)),
+    };
+    let Ok(yday) = i16::try_from(julian) else {
+        return None;
+    };
+    let days_in_year = i64::from(first.days_in_year());
+    if julian <= days_in_year {
+        let resolved = first.checked_add(Span::new().days(julian - 1)).ok()?;
+        return Some(Ok((resolved, yday)));
+    }
+    if year == 9999 {
+        return Some(Err(date::year_out_of_range(10000)));
+    }
+    let next_jan1 = CivilDate::new(year + 1, 1, 1).ok()?;
+    let resolved = next_jan1
+        .checked_add(Span::new().days(julian - days_in_year - 1))
+        .ok()?;
+    Some(Ok((resolved, yday)))
 }
 
 /// A `%z` token, with separator validation deferred until the entire input matches.
