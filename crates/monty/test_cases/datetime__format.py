@@ -435,3 +435,55 @@ assert datetime.datetime.strptime('2024-03-01 060', '%Y-%m-%d %j') == datetime.d
 assert datetime.datetime.strptime('2023 366', '%Y %j') == datetime.datetime(2024, 1, 1)
 assert datetime.datetime.strptime('2024 366', '%Y %j') == datetime.datetime(2024, 12, 31)
 assert datetime.datetime.strptime('2023 W01 1 010', '%Y W%W %w %j') == datetime.datetime(2023, 1, 10)
+
+# === strptime requires literal whitespace and four-digit %Y / %G, and supports %t / %n ===
+for _text, _format in [
+    ('2024', '%Y '),
+    ('2024', ' %Y'),
+    ('ab', 'a b'),
+    ('', ' '),
+    ('2024-06-15', '%Y-%m-%d %z'),
+    ('2024 01', '%Y%m'),
+    (' 2024-01-01', '%Y-%m-%d'),
+    ('5', '%Y'),
+    ('99', '%Y'),
+    ('999', '%Y'),
+    ('24-01-01', '%F'),
+    ('24-W01-1', '%G-W%V-%u'),
+]:
+    try:
+        datetime.datetime.strptime(_text, _format)
+        assert False, f'expected ValueError for ({_text!r}, {_format!r})'
+    except ValueError as exc:
+        assert str(exc) == f"time data '{_text}' does not match format '{_format}'", (_text, _format, str(exc))
+
+for _text, _format in [
+    ('0000-01-01', '%Y-%m-%d'),
+    ('0000 001', '%Y %j'),
+    ('0000-W01-1', '%G-W%V-%u'),
+]:
+    try:
+        datetime.datetime.strptime(_text, _format)
+        assert False, f'expected ValueError for ({_text!r}, {_format!r})'
+    except ValueError as exc:
+        assert str(exc) == 'year must be in 1..9999, not 0', (_text, _format, str(exc))
+
+assert datetime.datetime.strptime('2024   01', '%Y %m') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024\t\n 01', '%Y %m') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024\u00a001', '%Y %m') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024\x0b01', '%Y %m') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024-W01-1', '%G-W%V-%u') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024-W01-1 2025', '%G-W%V-%u %Y') == datetime.datetime(2024, 1, 1)
+assert datetime.datetime.strptime('2024-01-01\t12:30:45', '%Y-%m-%d%t%H:%M:%S') == datetime.datetime(
+    2024, 1, 1, 12, 30, 45
+)
+assert datetime.datetime.strptime('2024-01-01\n12:30:45', '%Y-%m-%d%n%H:%M:%S') == datetime.datetime(
+    2024, 1, 1, 12, 30, 45
+)
+assert datetime.datetime.strptime('2024-01-0112:30:45', '%Y-%m-%d%t%H:%M:%S') == datetime.datetime(
+    2024, 1, 1, 12, 30, 45
+)
+assert datetime.datetime.strptime('2024-01-01 \t\n 12:30:45', '%Y-%m-%d%t%H:%M:%S') == datetime.datetime(
+    2024, 1, 1, 12, 30, 45
+)
+assert datetime.datetime.strptime('ab2024-01-01', 'a%tb%Y-%m-%d') == datetime.datetime(2024, 1, 1)

@@ -69,8 +69,15 @@ pub(crate) fn parse(input: &str, format: &str, policy: &OsPolicy, tracker: &Reso
     )
     .expect("parser validates clock components");
     let weekday = parsed.weekday();
+    let year = matched
+        .year
+        .or(matched.iso_week_year)
+        .or_else(|| parsed.year())
+        .unwrap_or(1900);
     Ok(ParsedTime {
-        wall: parsed_date(parsed).ok_or_else(mismatch)??.to_datetime(time),
+        wall: parsed_date(parsed, year, matched.iso_week_year)
+            .ok_or_else(mismatch)??
+            .to_datetime(time),
         weekday,
         second,
         offset_seconds: matched.offset_seconds,
@@ -83,6 +90,8 @@ struct MatchedFields<'a> {
     format: String,
     input: String,
     remaining: &'a str,
+    year: Option<i16>,
+    iso_week_year: Option<i16>,
     hour: Option<ClockHour>,
     pm: bool,
     minute: Option<i8>,
@@ -127,7 +136,7 @@ fn match_fields<'a>(
         tracker.check_time_every(step)?;
         if !failed.contains(&(format.len(), at)) {
             if let Some((before, field, after)) = split_field(format) {
-                if let Ok((_, consumed)) = BrokenDownTime::parse_prefix(before, &input[at..])
+                if let Some(consumed) = match_literal_segment(before, &input[at..])
                     && let Some((len, shorter)) = field_lengths(&input[at + consumed..], field, zones)
                 {
                     fields.push(FieldMatch {
@@ -143,7 +152,7 @@ fn match_fields<'a>(
                     format = after;
                     continue;
                 }
-            } else if let Ok((_, consumed)) = BrokenDownTime::parse_prefix(format, &input[at..]) {
+            } else if let Some(consumed) = match_literal_segment(format, &input[at..]) {
                 return Ok(collect_fields(input, &fields, format, at, consumed));
             }
         }
@@ -181,6 +190,11 @@ fn retry_field<'f>(
 /// Returns the greedy token length and the first shorter numeric alternative.
 fn field_lengths(input: &str, field: char, zones: Option<&[String; 2]>) -> Option<(usize, Option<usize>)> {
     let len = match field {
+        // CPython's `%Y` and `%G` require exactly four ASCII digits.
+        'Y' | 'G' => {
+            let bytes = input.as_bytes();
+            return (bytes.len() >= 4 && bytes[..4].iter().all(u8::is_ascii_digit)).then_some((4, None));
+        }
         'H' | 'I' | 'M' | 'S' => {
             let (_, len) = clock_number(input, field)?;
             let shorter = input
@@ -225,10 +239,16 @@ fn collect_fields<'a>(
 ) -> Option<MatchedFields<'a>> {
     let mut matched = MatchedFields::default();
     for field in fields {
-        matched.format.push_str(field.before);
-        matched.input.push_str(&input[field.input_start..field.field_start]);
+        push_normalized_segment(
+            &mut matched.format,
+            &mut matched.input,
+            field.before,
+            &input[field.input_start..field.field_start],
+        )?;
         let token = &input[field.field_start..field.field_start + field.len];
         match field.field {
+            'Y' => matched.year = Some(token.parse().ok()?),
+            'G' => matched.iso_week_year = Some(token.parse().ok()?),
             'H' | 'I' | 'M' | 'S' => {
                 let (value, _) = clock_number(token, field.field)?;
                 match field.field {
@@ -260,19 +280,116 @@ fn collect_fields<'a>(
         matched.format.push('@');
         matched.input.push('@');
     }
-    matched.format.push_str(tail);
-    matched.input.push_str(&input[at..at + consumed]);
+    push_normalized_segment(&mut matched.format, &mut matched.input, tail, &input[at..at + consumed])?;
     matched.remaining = &input[at + consumed..];
     Some(matched)
 }
 
-/// Finds the next clock or zone directive, skipping escaped percents.
+/// Appends a segment already validated by [`match_literal_segment`] into the Jiff buffers
+/// in lockstep, normalizing Unicode whitespace runs to ASCII spaces and dropping `%t`/`%n`.
+fn push_normalized_segment(
+    format_out: &mut String,
+    input_out: &mut String,
+    mut fmt: &str,
+    mut input: &str,
+) -> Option<()> {
+    while !fmt.is_empty() {
+        if let Some(rest) = fmt.strip_prefix('%') {
+            if let Some(after_pct) = rest.strip_prefix('%') {
+                format_out.push_str("%%");
+                input_out.push('%');
+                input = input.strip_prefix('%')?;
+                fmt = after_pct;
+            } else if rest.starts_with('t') || rest.starts_with('n') {
+                input = input.trim_start_matches(char::is_whitespace);
+                fmt = &rest[1..];
+            } else {
+                let (end, _) = strptime_directive(fmt);
+                let (_, consumed) = BrokenDownTime::parse_prefix(&fmt[..end], input).ok()?;
+                format_out.push_str(&fmt[..end]);
+                input_out.push_str(&input[..consumed]);
+                input = &input[consumed..];
+                fmt = &fmt[end..];
+            }
+        } else if fmt.chars().next().is_some_and(char::is_whitespace) {
+            format_out.push(' ');
+            input_out.push(' ');
+            input = input.trim_start_matches(char::is_whitespace);
+            fmt = fmt.trim_start_matches(char::is_whitespace);
+        } else {
+            let c = fmt.chars().next()?;
+            input = input.strip_prefix(c)?;
+            format_out.push(c);
+            input_out.push(c);
+            fmt = &fmt[c.len_utf8()..];
+        }
+    }
+    Some(())
+}
+
+/// Matches a format segment containing literals, whitespace runs, `%t`/`%n`, `%%`,
+/// and Jiff-parsed directives (`%m`, `%d`, `%a`, `%b`, `%j`, etc.).
+///
+/// Unlike Jiff's `BrokenDownTime::parse_prefix`, literal runs of whitespace require
+/// at least one Unicode whitespace character in the input, matching CPython's `\s+`.
+fn match_literal_segment(mut fmt: &str, mut input: &str) -> Option<usize> {
+    let start_len = input.len();
+    while !fmt.is_empty() {
+        if let Some(rest) = fmt.strip_prefix('%') {
+            if let Some(after_pct) = rest.strip_prefix('%') {
+                input = input.strip_prefix('%')?;
+                fmt = after_pct;
+            } else if rest.starts_with('t') || rest.starts_with('n') {
+                input = input.trim_start_matches(char::is_whitespace);
+                fmt = &rest[1..];
+            } else {
+                let (end, key) = strptime_directive(fmt);
+                // Jiff's `parse_prefix` skips leading whitespace before numeric directives,
+                // whereas CPython only allows a single leading space for `%d` and `%e`
+                // (`%H` and `%I` are handled independently in `clock_number`).
+                if input.chars().next().is_some_and(char::is_whitespace) {
+                    let single_space_before_digit = matches!(key, "d" | "e")
+                        && input.starts_with(' ')
+                        && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+                    if !single_space_before_digit {
+                        return None;
+                    }
+                }
+                let (_, consumed) = BrokenDownTime::parse_prefix(&fmt[..end], input).ok()?;
+                input = &input[consumed..];
+                fmt = &fmt[end..];
+            }
+        } else if fmt.chars().next().is_some_and(char::is_whitespace) {
+            let mut ws = input.chars();
+            let first = ws.next()?;
+            if !first.is_whitespace() {
+                return None;
+            }
+            let mut consumed = first.len_utf8();
+            for c in ws {
+                if !c.is_whitespace() {
+                    break;
+                }
+                consumed += c.len_utf8();
+            }
+            input = &input[consumed..];
+            fmt = fmt.trim_start_matches(char::is_whitespace);
+        } else {
+            let c = fmt.chars().next()?;
+            input = input.strip_prefix(c)?;
+            fmt = &fmt[c.len_utf8()..];
+        }
+    }
+    Some(start_len - input.len())
+}
+
+/// Finds the next independently parsed directive, skipping escaped percents.
 fn split_field(format: &str) -> Option<(&str, char, &str)> {
     let mut chars = format.char_indices();
     while let Some((at, c)) = chars.next() {
         if c == '%' {
             let (_, field) = chars.next()?;
-            if matches!(field, 'H' | 'I' | 'M' | 'S' | 'f' | 'p' | 'z' | 'q' | 'Z') {
+            if matches!(field, 'H' | 'I' | 'M' | 'S' | 'f' | 'p' | 'z' | 'q' | 'Z' | 'Y' | 'G') {
                 return Some((&format[..at], field, &format[at + 2..]));
             }
         }
@@ -390,7 +507,7 @@ fn strptime_directive(directive: &str) -> (usize, &str) {
 fn is_strptime_directive(key: &str) -> bool {
     let mut chars = key.chars();
     match (chars.next(), chars.next(), chars.next()) {
-        (Some(c), None, _) => "%ABGHIMPRSTUVWXYZabcdefjklmpruwxyz".contains(c),
+        (Some(c), None, _) => "%ABGHIMPRSTUVWXYZabcdefjklmnprtuwxyz".contains(c),
         (Some('O'), Some(c), None) => "CHIMSdempwy".contains(c),
         _ => false,
     }
@@ -407,17 +524,30 @@ fn format_mismatch(input: &str, format: &str) -> RunError {
 
 /// Supplies missing date fields without masking ordinal or week dates.
 /// As in CPython, `%j` wins over month and day and counts on past the year's end.
-fn parsed_date(mut parsed: BrokenDownTime) -> Option<RunResult<CivilDate>> {
-    let year = parsed.year().unwrap_or(1900);
-    let has_week_date = parsed.iso_week_year().is_some()
+fn parsed_date(mut parsed: BrokenDownTime, year: i16, iso_week_year: Option<i16>) -> Option<RunResult<CivilDate>> {
+    let has_week_date = iso_week_year.is_some()
+        || parsed.iso_week_year().is_some()
         || (parsed.weekday().is_some()
             && (parsed.sunday_based_week().is_some() || parsed.monday_based_week().is_some()));
     if let Some(day) = parsed.day_of_year() {
-        let first = CivilDate::new(year, 1, 1).ok()?;
-        Some(Ok(first.checked_add(Span::new().days(day - 1)).ok()?))
+        if (1..=9999).contains(&year) {
+            let first = CivilDate::new(year, 1, 1).ok()?;
+            Some(Ok(first.checked_add(Span::new().days(day - 1)).ok()?))
+        } else {
+            Some(date::from_ymd(i32::from(year), 1, 1).map(|date| date.0))
+        }
     } else if has_week_date {
-        parsed.set_year(Some(year)).ok()?;
-        Some(Ok(parsed.to_date().ok()?))
+        if let Some(iso_year) = iso_week_year {
+            parsed.set_iso_week_year(Some(iso_year)).ok()?;
+        } else {
+            parsed.set_year(Some(year)).ok()?;
+        }
+        if let Ok(date) = parsed.to_date() {
+            Some(Ok(date))
+        } else {
+            let err_year = iso_week_year.unwrap_or(year);
+            Some(date::from_ymd(i32::from(err_year), 1, 1).map(|date| date.0))
+        }
     } else {
         Some(
             // drop-lint: ignore call std::result::Result<types::date::Date, exception_private::RunError> --

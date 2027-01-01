@@ -1510,7 +1510,7 @@ impl<'heap> PyAttrs<'heap> for PyDateTimeImpl {
         } = strptime::parse(&date_string, &fmt, vm.env.os_policy, heap.tracker())?;
 
         if !year_in_python_range(naive.date().year()) {
-            return Err(SimpleException::new_msg(ExcType::ValueError, "year is out of range").into());
+            return Err(date::year_out_of_range(naive.date().year()));
         }
         if let Some(offset_seconds) = offset_seconds {
             timezone::check_offset_seconds(offset_seconds)?;

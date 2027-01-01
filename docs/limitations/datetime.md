@@ -101,9 +101,6 @@ Class methods supported: `today()`, `now(tz=None)`, `fromtimestamp(timestamp, tz
     host's `time.tzname`.
     A named session zone with a `'call_host'` clock has no year to obtain its abbreviations from, so only UTC and GMT
     are accepted in that configuration.
-- `strptime()` matches whitespace in the format as zero or more characters and `%Y` as one to four digits, where
-    CPython requires at least one whitespace character and exactly four digits:
-    `strptime('2024', ' %Y')` and `strptime('99', '%Y')` succeed in Monty.
 - `strptime()`'s `%O` locale forms (`%Od`, `%OH`, ...) never match, raising `does not match format`;
     CPython matches them against the locale's alternative digits, which the C locale leaves empty.
 - Repeated clock or zone directives in `strptime()` are not rejected when compiling the format.
