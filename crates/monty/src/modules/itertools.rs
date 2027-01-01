@@ -345,53 +345,64 @@ fn call_islice(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
 
 /// Resolves `islice`'s overloaded positional slots into `(start, stop, step)`.
 ///
-/// With two arguments the second is `stop`; with three or more it is `start`.
-/// CPython words the two failures differently, so they are not interchangeable.
+/// With two arguments the second is `stop`; with three or more it is `start` and
+/// `stop`. CPython parses `stop` before rejecting `start`, names `stop` when
+/// `stop` is `-1` or fails `PyLong_AsSsize_t`, and reports `Indices` for other
+/// negative `isize` values (including `isize::MIN`) or a bad `start`.
 fn islice_bounds(
     first: &Value,
     second: Option<&Value>,
     third: Option<&Value>,
     vm: &mut VM<'_>,
 ) -> RunResult<(usize, Option<usize>, usize)> {
-    match second {
-        None => match islice_index(first, vm)? {
-            IsliceBound::Unbounded => Ok((0, None, 1)),
-            IsliceBound::Index(stop) => Ok((0, Some(stop), 1)),
-            IsliceBound::Invalid => Err(ExcType::islice_bad_stop()),
-        },
-        Some(second) => {
-            // A `start` of `None` means "from the beginning", as in a slice.
-            let start = match islice_index(first, vm)? {
-                IsliceBound::Unbounded => 0,
-                IsliceBound::Index(start) => start,
-                IsliceBound::Invalid => return Err(ExcType::islice_bad_indices()),
-            };
-            let stop = match islice_index(second, vm)? {
-                IsliceBound::Unbounded => None,
-                IsliceBound::Index(stop) => Some(stop),
-                IsliceBound::Invalid => return Err(ExcType::islice_bad_indices()),
-            };
-            // A step of `None` is 1; zero and negatives are rejected outright.
-            let step = match third.map(|third| islice_index(third, vm)).transpose()? {
-                None | Some(IsliceBound::Unbounded) => 1,
-                Some(IsliceBound::Index(step)) if step > 0 => step,
-                Some(_) => return Err(ExcType::islice_bad_step()),
-            };
-            Ok((start, stop, step))
-        }
+    let Some(second) = second else {
+        let stop = islice_stop(islice_index(first, vm)?)?;
+        return Ok((0, stop, 1));
+    };
+    // A `start` of `None` means "from the beginning", as in a slice.
+    let start = match islice_index(first, vm)? {
+        IsliceBound::Unbounded => Some(0),
+        IsliceBound::Index(start) => Some(start),
+        IsliceBound::MinusOne | IsliceBound::Negative | IsliceBound::Invalid => None,
+    };
+    let stop = islice_stop(islice_index(second, vm)?)?;
+    let start = start.ok_or_else(ExcType::islice_bad_indices)?;
+    // A step of `None` is 1; zero and negatives are rejected outright.
+    let step = match third.map(|third| islice_index(third, vm)).transpose()? {
+        None | Some(IsliceBound::Unbounded) => 1,
+        Some(IsliceBound::Index(step)) if step > 0 => step,
+        Some(_) => return Err(ExcType::islice_bad_step()),
+    };
+    Ok((start, stop, step))
+}
+
+/// Resolves `islice`'s `stop` slot, preserving CPython's distinction between
+/// `-1`/overflow/non-integers (`Stop argument`) and smaller negative `isize`
+/// values (`Indices`).
+fn islice_stop(bound: IsliceBound) -> RunResult<Option<usize>> {
+    match bound {
+        IsliceBound::Unbounded => Ok(None),
+        IsliceBound::Index(stop) => Ok(Some(stop)),
+        IsliceBound::Negative => Err(ExcType::islice_bad_indices()),
+        IsliceBound::MinusOne | IsliceBound::Invalid => Err(ExcType::islice_bad_stop()),
     }
 }
 
 /// One parsed `islice` bound.
 ///
-/// Three-way rather than `Option<usize>`: `stop` accepts an explicit `None`
-/// where `step` does not, so the two rejections must stay distinguishable.
+/// Distinguishes `-1` from other negative `isize` values because CPython checks
+/// `PyLong_AsSsize_t`'s `-1` sentinel for `stop` before checking `< 0`.
+#[derive(Clone, Copy)]
 enum IsliceBound {
     /// Python `None` — unbounded for `stop`, the default for `start`/`step`.
     Unbounded,
     /// An index in `0 ..= sys.maxsize`.
     Index(usize),
-    /// Neither, so the caller raises.
+    /// `-1`, which shares CPython's `PyLong_AsSsize_t` failure sentinel.
+    MinusOne,
+    /// A negative `isize` strictly below `-1` (including `isize::MIN`).
+    Negative,
+    /// Neither `None` nor representable as `isize`, so the caller raises.
     Invalid,
 }
 
@@ -413,7 +424,13 @@ fn islice_index(value: &Value, vm: &mut VM<'_>) -> RunResult<IsliceBound> {
             Err(e) => return Err(e),
         },
     };
-    Ok(usize::try_from(index).map_or(IsliceBound::Invalid, IsliceBound::Index))
+    Ok(if let Ok(index) = usize::try_from(index) {
+        IsliceBound::Index(index)
+    } else if index == -1 {
+        IsliceBound::MinusOne
+    } else {
+        IsliceBound::Negative
+    })
 }
 
 /// `itertools.chain(*iterables)` — each argument's items, back to back.

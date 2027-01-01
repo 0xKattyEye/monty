@@ -150,12 +150,65 @@ try:
 except ValueError as exc:
     assert str(exc) == 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'
 
-# ...while three or more arguments stop distinguishing which was at fault.
 try:
-    itertools.islice([1], -1, 2)
+    itertools.islice([1], -(2**63))
     assert False, 'expected ValueError'
 except ValueError as exc:
     assert str(exc) == 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'
+
+try:
+    itertools.islice([1], 2**63)
+    assert False, 'expected ValueError'
+except ValueError as exc:
+    assert str(exc) == 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'
+
+# Three or more arguments still name `stop` when `stop` itself is invalid, even
+# if `start` is invalid too, and keep CPython's distinction between `-1` and
+# smaller negative `isize` values.
+for args, message in [
+    (([1], None, -1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, -1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, 'bad'), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], -1, -1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], -1, 'bad'), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 'bad', -1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, 2**63), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, -(2**63) - 1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], -1, 2), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, -2), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, -(2**63)), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], -(2**63), 2), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], -(2**63), -1), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, 1, -(2**63)), 'Step for islice() must be a positive integer or None.'),
+]:
+    try:
+        itertools.islice(*args)
+        assert False, f'expected ValueError for {args!r}'
+    except ValueError as exc:
+        assert str(exc) == message
+
+
+class _Index:
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+assert list(itertools.islice(range(5), _Index(1), _Index(4), _Index(2))) == [1, 3]
+for args, message in [
+    (([1], _Index(-1)), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, _Index(-1)), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], _Index(-1), 2), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], 0, _Index(-(2**63))), 'Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+    (([1], _Index(-1), _Index(-1)), 'Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.'),
+]:
+    try:
+        itertools.islice(*args)
+        assert False, f'expected ValueError for {args!r}'
+    except ValueError as exc:
+        assert str(exc) == message
 
 try:
     itertools.islice([1], 0, 1, 0)
