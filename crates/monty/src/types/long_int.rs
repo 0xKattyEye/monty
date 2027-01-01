@@ -1066,6 +1066,7 @@ impl LongInt {
 
     /// Left-shifts an immediate integer, promoting only when the result requires it.
     pub(crate) fn left_shift_i64(value: i64, shift: u64, vm: &VM<'_>) -> RunResult<Value> {
+        check_lshift_digits_u64(value, shift)?;
         let bits = u64::from(value.unsigned_abs().bit_width());
         check_lshift_size(bits, shift, vm.heap.tracker())?;
         if value == 0 {
@@ -1088,6 +1089,56 @@ impl LongInt {
                 Ok(Self::new(BigInt::from(value) << shift).into_value(vm.heap))
             }
         }
+    }
+}
+
+/// Bits per digit in CPython's `PyLong` (30 on 64-bit platforms, 15 on 32-bit).
+#[cfg(target_pointer_width = "32")]
+const LSHIFT_DIGIT_BITS: u64 = 15;
+#[cfg(not(target_pointer_width = "32"))]
+const LSHIFT_DIGIT_BITS: u64 = 30;
+
+/// CPython's `MAX_LONG_DIGITS` ceiling for left-shift digit counts.
+const MAX_LSHIFT_DIGITS: u64 = (isize::MAX as u64) / LSHIFT_DIGIT_BITS;
+
+/// Validates that a non-zero left shift fits within CPython's `MAX_LONG_DIGITS`,
+/// returning the `u64` shift count.
+///
+/// CPython's `long_lshift1` computes `lhs_digits + shift / bits + (shift % bits != 0)`
+/// and raises `OverflowError: too many digits in integer` once that exceeds `MAX_LONG_DIGITS`.
+/// Checking this before `check_lshift_size` / `BigInt << shift` prevents shifts like
+/// `1 << (2**63 - 1)` from requesting exabyte allocations or hanging when no memory limit is set.
+pub(crate) fn check_lshift_digits(lhs: &BigInt, shift: &BigInt) -> RunResult<u64> {
+    if lhs.is_zero() {
+        return Ok(0);
+    }
+    let Some(shift) = shift.to_u64() else {
+        return Err(ExcType::overflow_too_many_digits());
+    };
+    let lhs_digits = lhs.bits().div_ceil(LSHIFT_DIGIT_BITS);
+    check_lshift_digits_count(lhs_digits, shift)?;
+    Ok(shift)
+}
+
+/// Validates a `u64` shift count for an immediate integer against CPython's `MAX_LONG_DIGITS`.
+fn check_lshift_digits_u64(value: i64, shift: u64) -> RunResult<()> {
+    if value == 0 {
+        return Ok(());
+    }
+    let lhs_digits = u64::from(value.unsigned_abs().bit_width()).div_ceil(LSHIFT_DIGIT_BITS);
+    check_lshift_digits_count(lhs_digits, shift)
+}
+
+fn check_lshift_digits_count(lhs_digits: u64, shift: u64) -> RunResult<()> {
+    let wordshift = shift / LSHIFT_DIGIT_BITS;
+    let remshift = shift % LSHIFT_DIGIT_BITS;
+    let new_digits = lhs_digits
+        .saturating_add(wordshift)
+        .saturating_add(u64::from(remshift != 0));
+    if new_digits > MAX_LSHIFT_DIGITS {
+        Err(ExcType::overflow_too_many_digits())
+    } else {
+        Ok(())
     }
 }
 

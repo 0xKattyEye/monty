@@ -8,8 +8,8 @@ use num_integer::Integer;
 use num_traits::{Signed, ToPrimitive, Zero};
 
 use super::{
-    LongInt, bigint_divmod_tuple, bigint_to_f64_checked, bigint_true_divide, integer_value, long_int_pow_value,
-    modular_pow, wide_i128_into_value,
+    LongInt, bigint_divmod_tuple, bigint_to_f64_checked, bigint_true_divide, check_lshift_digits, integer_value,
+    long_int_pow_value, modular_pow, wide_i128_into_value,
 };
 use crate::{
     bytecode::VM,
@@ -238,7 +238,7 @@ pub(super) trait IntArithmetic {
             if lhs.is_zero() {
                 return Ok(Some(Value::Int(0)));
             }
-            let shift = rhs.to_u64().ok_or_else(ExcType::overflow_c_ssize_t)?;
+            let shift = check_lshift_digits(lhs, rhs)?;
             check_lshift_size(lhs.bits(), shift, vm.heap.tracker())?;
             Ok(Some(LongInt::new(lhs << shift).into_value(vm.heap)))
         } else {

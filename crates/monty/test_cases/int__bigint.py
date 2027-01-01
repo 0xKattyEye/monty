@@ -551,6 +551,28 @@ huge = -(2**100)
 huge >>= 2**70
 assert huge == -1
 
+# === Left shifts exceeding CPython's MAX_LONG_DIGITS raise OverflowError ===
+for lhs, shift in [
+    (1, 10**30),
+    (-1, 10**30),
+    (10**100, 10**100),
+    (1, 2**63 - 1),
+    (10**30, 2**63 - 1),
+    (-(10**30), 2**63 - 1),
+    (2**30, 2**63 - 37),
+]:
+    try:
+        _ = lhs << shift
+        assert False, f'expected OverflowError for {lhs} << {shift}'
+    except OverflowError as exc:
+        assert str(exc) == 'too many digits in integer'
+
+try:
+    _ = 1 << -(10**30)
+    assert False, 'expected ValueError for huge negative shift count'
+except ValueError as exc:
+    assert str(exc) == 'negative shift count'
+
 # === LongInt in range() ===
 # Note: Monty raises OverflowError immediately for range(10**100), while CPython
 # only raises when iterating or calling len(). We accept this difference for safety.

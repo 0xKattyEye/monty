@@ -2224,6 +2224,14 @@ pub(crate) trait ExcTypeExt: Sized {
         SimpleException::new_msg(ExcType::ValueError, "negative shift count").into()
     }
 
+    /// Creates an OverflowError when an integer result would exceed CPython's `MAX_LONG_DIGITS`.
+    ///
+    /// Matches CPython's format: `OverflowError: too many digits in integer`
+    #[must_use]
+    fn overflow_too_many_digits() -> RunError {
+        SimpleException::new_msg(ExcType::OverflowError, "too many digits in integer").into()
+    }
+
     /// Creates an OverflowError when converting values to C ssize_t (i64) for operations like length checks.
     ///
     /// Matches CPython's format: `OverflowError: Python int too large to convert to C ssize_t`
