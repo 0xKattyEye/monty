@@ -276,11 +276,7 @@ pub(crate) fn init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
 pub(crate) fn ieee_context(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let bits = args.get_one_arg("IEEEContext", vm.heap)?;
     defer_drop!(bits, vm);
-    let bits = match bits {
-        Value::Int(n) => *n,
-        Value::Bool(b) => i64::from(*b),
-        _ => return Err(ExcType::type_error_integer_required()),
-    };
+    let bits = bits.as_int(vm)?;
     if bits <= 0 || bits > IEEE_CONTEXT_MAX_BITS || bits % 32 != 0 {
         return Err(ExcType::value_error(format!(
             "argument must be a multiple of 32, with a maximum of {IEEE_CONTEXT_MAX_BITS}"

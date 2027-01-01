@@ -603,18 +603,43 @@ try:
 except TypeError as e:
     assert str(e) == "unhashable type: 'SignalDict'"
 
+
 # === IEEEContext ===
+class _BitsIndex:
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
 assert repr(decimal.IEEEContext(64)) == (
     'Context(prec=16, rounding=ROUND_HALF_EVEN, Emin=-383, Emax=384, capitals=1, clamp=1, flags=[], traps=[])'
 )
 assert repr(decimal.IEEEContext(128)) == (
     'Context(prec=34, rounding=ROUND_HALF_EVEN, Emin=-6143, Emax=6144, capitals=1, clamp=1, flags=[], traps=[])'
 )
-try:
-    decimal.IEEEContext(33)
-    assert False, 'expected ValueError'
-except ValueError as e:
-    assert str(e) == 'argument must be a multiple of 32, with a maximum of 512'
+assert repr(decimal.IEEEContext(_BitsIndex(128))) == (
+    'Context(prec=34, rounding=ROUND_HALF_EVEN, Emin=-6143, Emax=6144, capitals=1, clamp=1, flags=[], traps=[])'
+)
+for bad_bits in (33, -32, 0, 544, -(2**63), _BitsIndex(544)):
+    try:
+        decimal.IEEEContext(bad_bits)
+        assert False, f'expected ValueError for bits={bad_bits!r}'
+    except ValueError as e:
+        assert str(e) == 'argument must be a multiple of 32, with a maximum of 512'
+for huge_bits in (2**63, 10**40, _BitsIndex(2**63)):
+    try:
+        decimal.IEEEContext(huge_bits)
+        assert False, f'expected OverflowError for bits={huge_bits!r}'
+    except OverflowError as e:
+        assert str(e) == 'Python int too large to convert to C ssize_t'
+for bad_type, type_name in (('128', 'str'), (128.0, 'float'), (None, 'NoneType')):
+    try:
+        decimal.IEEEContext(bad_type)
+        assert False, f'expected TypeError for bits={bad_type!r}'
+    except TypeError as e:
+        assert str(e) == f"'{type_name}' object cannot be interpreted as an integer"
 
 # === the context affects str() and repr() ===
 with localcontext(capitals=0):
