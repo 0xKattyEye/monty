@@ -396,16 +396,7 @@ fn setstate(target: RandomTarget, args: ArgValues, vm: &mut VM<'_>) -> RunResult
     for entry in &entries[..Mt19937::state_len()] {
         words.push(state_word(entry, vm)?);
     }
-    let index = match &entries[Mt19937::state_len()] {
-        Value::Int(i) => *i,
-        Value::Bool(b) => i64::from(*b),
-        other => {
-            return Err(ExcType::type_error(format!(
-                "'{}' object cannot be interpreted as an integer",
-                other.py_type_name(vm)
-            )));
-        }
-    };
+    let index = entries[Mt19937::state_len()].as_int_with_overflow(vm, ExcType::overflow_c_long)?;
     let index = usize::try_from(index)
         .ok()
         .filter(|index| *index <= Mt19937::state_len())

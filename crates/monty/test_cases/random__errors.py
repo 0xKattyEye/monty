@@ -327,6 +327,45 @@ try:
 except ZeroDivisionError as exc:
     assert str(exc) == 'division by zero'
 assert random.expovariate(-2) < 0
+
+
+# === getstate() / setstate() index conversion ===
+class _Index:
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+state = rng.getstate()
+words = state[1]
+for index, expected_pos in [(0, 0), (624, 624), (True, 1), (False, 0), (_Index(0), 0), (_Index(624), 624)]:
+    rng.setstate((3, words[:-1] + (index,), None))
+    assert rng.getstate()[1][-1] == expected_pos
+
+rng.setstate((3, words, None))
+for bad_index in (-1, -(2**63), 625, 2**63 - 1, _Index(-1), _Index(625)):
+    try:
+        rng.setstate((3, words[:-1] + (bad_index,), None))
+        assert False, f'expected ValueError for index={bad_index!r}'
+    except ValueError as exc:
+        assert str(exc) == 'invalid state'
+    assert rng.getstate() == (3, words, None)
+
+for huge_index in (2**63, -(2**63) - 1, 10**40, _Index(2**63)):
+    try:
+        rng.setstate((3, words[:-1] + (huge_index,), None))
+        assert False, f'expected OverflowError for index={huge_index!r}'
+    except OverflowError as exc:
+        assert str(exc) == 'Python int too large to convert to C long'
+    assert rng.getstate() == (3, words, None)
+
+try:
+    rng.setstate((3, words[:-1] + (1.5,), None))
+    assert False, 'expected TypeError'
+except TypeError as exc:
+    assert str(exc) == "'float' object cannot be interpreted as an integer"
 for alpha, beta in ((0, 1), (1, -1)):
     try:
         random.gammavariate(alpha, beta)
