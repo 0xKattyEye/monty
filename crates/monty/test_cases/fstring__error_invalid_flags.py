@@ -162,3 +162,30 @@ try:
     assert False, 'expected mixed separators to fail'
 except ValueError as exc:
     assert str(exc) == "Cannot specify both ',' and '_'.", str(exc)
+
+# Adjacent mixed separators before a presentation type, precision, or after
+# fractional grouping must also report the grouping conflict rather than a
+# malformed-spec error or an unknown-format-code error.
+for spec in ('_,d', ',_d', '_,x', '_,s', '_,.2f', ',_.2f', '0_,d', '.,_', '._,', '.2,_', '.2_,'):
+    try:
+        format(1000, spec)
+        assert False, f'expected format({spec!r}) to fail'
+    except ValueError as exc:
+        assert str(exc) == "Cannot specify both ',' and '_'.", (spec, str(exc))
+
+try:
+    f'{1000:_,d}'
+    assert False, 'expected f-string adjacent mixed separators to fail with ValueError'
+except ValueError as exc:
+    assert str(exc) == "Cannot specify both ',' and '_'.", str(exc)
+
+# Doubled separators followed by a presentation type stay malformed specs.
+for value, spec in ((1000, ',,d'), (1000, '__d'), (1000.0, '.,,f')):
+    try:
+        format(value, spec)
+        assert False, f'expected format({spec!r}) to fail'
+    except ValueError as exc:
+        assert str(exc) == f"Invalid format specifier '{spec}' for object of type '{type(value).__name__}'", (
+            spec,
+            str(exc),
+        )

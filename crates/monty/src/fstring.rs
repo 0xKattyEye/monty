@@ -203,6 +203,14 @@ impl Grouping {
             Self::Underscore => '_',
         }
     }
+
+    /// The other grouping separator character (`_` for `,`, `,` for `_`).
+    fn other(self) -> char {
+        match self {
+            Self::Comma => '_',
+            Self::Underscore => ',',
+        }
+    }
 }
 
 impl Align {
@@ -511,11 +519,18 @@ impl ParsedFormatSpec {
         // Grouping option (`,` or `_` thousands separator). Whether it's
         // legal for the chosen presentation type can't be decided here (the
         // value type isn't known until format time for type-less specs), so
-        // it's validated in `format_with_spec`.
+        // it's validated in `format_with_spec`. However, an immediately
+        // adjacent opposite grouping char (`_,d`, `,_`) always conflicts even
+        // when followed by a presentation type or precision.
         result.grouping = chars.next_if(|c| matches!(c, ',' | '_')).map(|c| match c {
             ',' => Grouping::Comma,
             _ => Grouping::Underscore,
         });
+        if let Some(g) = result.grouping
+            && chars.peek() == Some(&g.other())
+        {
+            return Err(ParseFormatSpecReason::grouping_conflict(g, g.other()));
+        }
 
         // Parse precision and an optional fractional grouping option:
         // `.[precision][grouping]` (Python 3.14). The grouping char after the
@@ -528,6 +543,11 @@ impl ParsedFormatSpec {
                 ',' => Grouping::Comma,
                 _ => Grouping::Underscore,
             });
+            if let Some(g) = result.frac_grouping
+                && chars.peek() == Some(&g.other())
+            {
+                return Err(ParseFormatSpecReason::grouping_conflict(g, g.other()));
+            }
             // A `.` must introduce either precision digits or a fractional
             // grouping option; `.f`/`.`/`.d` are CPython's "missing precision".
             if result.precision.is_none() && result.frac_grouping.is_none() {
