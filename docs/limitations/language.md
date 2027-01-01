@@ -228,29 +228,6 @@ Divergences from CPython:
 - Other native module functions report the module they are imported from where CPython reports the module that defines them: `functools.reduce`, `bisect`, `csv` and `decimal` functions give `'functools'`, `'bisect'`, `'csv'` and `'decimal'` rather than `'_functools'`, `'_bisect'`, `'_csv'` and `'_decimal'`; `asyncio.gather` gives `'asyncio'` rather than `'asyncio.tasks'`; `tomllib.loads` gives `'tomllib'` rather than `'tomllib._parser'`; `hashlib.md5` gives `'hashlib'` rather than `'_hashlib'`; and `random.random` gives `'random'` rather than `None`.
 - Attributes cannot be set on functions — `fn.tag = True` raises `AttributeError: 'function' object has no attribute 'tag' and no __dict__ for setting new attributes`, and `fn.__name__ = 'x'` raises the same error naming `__name__`. Functions have no `__dict__`, so `functools.wraps` and attribute tagging have no equivalent.
 
-## Walrus assignments in lambda defaults
-
-Monty does not recognize a new enclosing local introduced only by a lambda default.
-
-For example, Monty raises `SyntaxError: no binding for nonlocal 'name' found` for this code:
-
-```python test="skip"
-def outer():
-    assert (lambda value=(name := 0): value)() == 0
-
-    def inner():
-        nonlocal name
-        name += 1
-
-    inner()
-    return name
-
-
-assert outer() == 1
-```
-
-CPython accepts this code, and `outer()` returns `1`.
-
 ## Float identity
 
 Monty identifies floats by their IEEE-754 bits rather than by object identity.

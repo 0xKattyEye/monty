@@ -263,3 +263,92 @@ def except_type_capture():
 
 
 assert except_type_capture() == 'KeyError'
+
+
+# Walrus assignments in lambda defaults bind in the enclosing scope.
+def lambda_default_walrus_nonlocal():
+    assert (lambda value=(name := 0): value)() == 0
+
+    def inner():
+        nonlocal name
+        name += 1
+
+    inner()
+    return name
+
+
+assert lambda_default_walrus_nonlocal() == 1
+
+
+def lambda_kwonly_default_walrus_nonlocal():
+    f = lambda *, k=(name := 7): k
+    assert f() == 7
+
+    def inner():
+        nonlocal name
+        name += 2
+
+    inner()
+    return name
+
+
+assert lambda_kwonly_default_walrus_nonlocal() == 9
+
+
+def lambda_default_comp_walrus_nonlocal():
+    f = lambda xs=[(y := i) for i in range(3)]: xs
+
+    def inner():
+        nonlocal y
+        y += 10
+
+    f()
+    inner()
+    return y
+
+
+assert lambda_default_comp_walrus_nonlocal() == 12
+
+
+def lambda_default_walrus_captured_by_body():
+    f = lambda x=(y := 5): (x, y)
+
+    def inner():
+        nonlocal y
+        y += 1
+
+    res = f()
+    inner()
+    return res, y
+
+
+assert lambda_default_walrus_captured_by_body() == ((5, 5), 6)
+
+
+def lambda_default_walrus_in_comprehension_nonlocal():
+    fs = [lambda x=(y := i): (x, y) for i in range(3)]
+
+    def inner():
+        nonlocal y
+        y += 5
+
+    inner()
+    return fs[0](), fs[2](), y
+
+
+assert lambda_default_walrus_in_comprehension_nonlocal() == ((0, 7), (2, 7), 7)
+
+
+def nested_lambda_default_walrus_nonlocal():
+    f = lambda x=(lambda y=(z := 5): y): x()
+
+    def inner():
+        nonlocal z
+        z += 1
+
+    res = f()
+    inner()
+    return res, z
+
+
+assert nested_lambda_default_walrus_nonlocal() == (5, 6)

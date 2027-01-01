@@ -3251,8 +3251,18 @@ fn collect_assigned_names_from_expr(
                 collect_assigned_names_from_expr(e, assigned_names, interner);
             }
         }
-        // Lambda bodies have their own scope - walrus inside them doesn't affect us
-        Expr::LambdaRaw { .. } | Expr::Lambda { .. } => {}
+        // Lambda bodies have their own scope, so walrus inside them doesn't affect us,
+        // but default expressions evaluate in the enclosing scope.
+        Expr::LambdaRaw { signature, .. } => {
+            for default in signature.default_exprs() {
+                collect_assigned_names_from_expr(default, assigned_names, interner);
+            }
+        }
+        Expr::Lambda { func_def, .. } => {
+            for default in &func_def.default_exprs {
+                collect_assigned_names_from_expr(default, assigned_names, interner);
+            }
+        }
         // Leaf expressions don't contain walrus operators
         Expr::Literal(_) | Expr::Builtin(_) | Expr::Name(_) => {}
     }
