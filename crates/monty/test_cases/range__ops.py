@@ -279,3 +279,23 @@ check_error(lambda: r.count(x=1), TypeError, 'range.count() takes no keyword arg
 check_error(lambda: r.index(), TypeError, 'range.index() takes exactly one argument (0 given)')
 check_error(lambda: r.index(1, 2), TypeError, 'range.index() takes exactly one argument (2 given)')
 check_error(lambda: r.index(x=1), TypeError, 'range.index() takes no keyword arguments')
+
+# === Slicing and indexing ranges whose length exceeds i64::MAX ===
+full_range = range(-(2**63), 2**63 - 1)
+full_desc = range(2**63 - 1, -(2**63), -1)
+assert repr(full_range[-10:]) == 'range(9223372036854775797, 9223372036854775807)'
+assert repr(full_range[:-10]) == 'range(-9223372036854775808, 9223372036854775797)'
+assert repr(full_range[-10:-2]) == 'range(9223372036854775797, 9223372036854775805)'
+assert repr(full_range[::2]) == 'range(-9223372036854775808, 9223372036854775807, 2)'
+assert repr(full_range[1::3]) == 'range(-9223372036854775807, 9223372036854775807, 3)'
+assert repr(full_desc[-5:]) == 'range(-9223372036854775803, -9223372036854775808, -1)'
+assert repr(full_desc[:-5]) == 'range(9223372036854775807, -9223372036854775803, -1)'
+assert repr(full_desc[::2]) == 'range(9223372036854775807, -9223372036854775808, -2)'
+# Indices outside i64 can still address elements of a >i64::MAX range,
+# and out-of-range big ints raise range's standard IndexError.
+assert full_range[2**63] == 0
+assert full_range[-(2**63) - 5] == -6
+check_error(lambda: full_range[10**30], IndexError, 'range object index out of range')
+check_error(lambda: full_range[-(10**30)], IndexError, 'range object index out of range')
+check_error(lambda: range(10)[10**30], IndexError, 'range object index out of range')
+check_error(lambda: range(10)[-(10**30)], IndexError, 'range object index out of range')

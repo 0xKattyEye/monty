@@ -11,6 +11,7 @@ use std::{
 
 use monty_macros::pyattrs;
 use num_integer::div_ceil;
+use num_traits::ToPrimitive;
 
 use crate::{
     args::ArgValues,
@@ -154,8 +155,29 @@ impl Range {
     /// Returns a new range object representing the sliced view.
     /// The new range has computed start, stop, and step values.
     fn getitem_slice(&self, slice: &super::Slice, heap: &Heap) -> RunResult<Value> {
-        let range_len = self.len();
-        let (start, stop, step) = slice.indices(range_len)?;
+        let len = self.len_i128();
+        let step = slice.step.unwrap_or(1);
+        if step == 0 {
+            return Err(ExcType::value_error_slice_step_zero());
+        }
+        // Compute slice indices in `i128` directly from `len_i128()` so ranges whose
+        // length exceeds `i64::MAX` (up to `2^64 - 1`) are not silently truncated.
+        let normalize = |index: i64, lower: i128, upper: i128| -> i128 {
+            let idx = i128::from(index);
+            let normalized = if idx < 0 { idx + len } else { idx };
+            normalized.clamp(lower, upper)
+        };
+        let (start, stop) = if step > 0 {
+            (
+                slice.start.map_or(0, |s| normalize(s, 0, len)),
+                slice.stop.map_or(len, |s| normalize(s, 0, len)),
+            )
+        } else {
+            (
+                slice.start.map_or(len - 1, |s| normalize(s, -1, len - 1)),
+                slice.stop.map_or(-1, |s| normalize(s, -1, len - 1)),
+            )
+        };
 
         // All intermediate arithmetic is done in `i128` to avoid saturating during
         // calculation. If any of the resulting `start`, `stop`, or `step`
@@ -167,10 +189,10 @@ impl Range {
         let slice_step = i128::from(step);
 
         let new_step_i128 = self_step * slice_step;
-        let new_start_i128 = self_start + i128::from(start) * self_step;
+        let new_start_i128 = self_start + start * self_step;
         // Like CPython, the stop is the slice's stop index mapped through the range,
         // not rounded up to the next multiple of the new step.
-        let new_stop_i128 = self_start + i128::from(stop) * self_step;
+        let new_stop_i128 = self_start + stop * self_step;
 
         let new_step = i64::try_from(new_step_i128).map_err(|_| ExcType::overflow_c_ssize_t())?;
         let new_start = i64::try_from(new_start_i128).map_err(|_| ExcType::overflow_c_ssize_t())?;
@@ -239,8 +261,30 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Range> {
 
         // Calculate in i128 space to avoid overflow issues with large ranges and indices.
 
-        // Extract integer index, accepting Int, Bool (True=1, False=0), and LongInt
-        let index = i128::from(key.as_index(vm, Type::Range)?);
+        // Extract integer index, accepting Int, Bool (True=1, False=0), LongInt, and __index__.
+        let index = match key {
+            Value::Int(i) => i128::from(*i),
+            Value::Bool(b) => i128::from(i64::from(*b)),
+            _ => {
+                let resolved = key
+                    .py_index_impl_sync(vm)?
+                    .ok_or_else(|| ExcType::type_error_indices(Type::Range, &key.py_type_name(vm)))?;
+                defer_drop!(resolved, vm);
+                match resolved {
+                    Value::Int(i) => i128::from(*i),
+                    Value::Bool(b) => i128::from(i64::from(*b)),
+                    _ => {
+                        let big = resolved.as_long_int(vm).expect("py_index returned an integer");
+                        match big.to_i128() {
+                            Some(i) => i,
+                            // `len_i128()` is at most `u64::MAX` (< 2^64), so any int outside
+                            // `i128` is out of range for every `Range`.
+                            None => return Err(ExcType::range_index_error()),
+                        }
+                    }
+                }
+            }
+        };
 
         // Get range length for normalization
         let len = range.len_i128();
