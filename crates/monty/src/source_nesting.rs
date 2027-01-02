@@ -424,6 +424,60 @@ fn can_short_circuit_nesting_scan(source: &str) -> bool {
         ) {
             return false;
         }
+        if b.is_ascii_digit() {
+            if b == b'0'
+                && let Some(&radix) = bytes.get(i + 1)
+                && matches!(radix, b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+            {
+                i += 2;
+                match radix {
+                    b'x' | b'X' => {
+                        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                    b'o' | b'O' => {
+                        while i < bytes.len() && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        while i < bytes.len() && matches!(bytes[i], b'0'..=b'1' | b'_') {
+                            i += 1;
+                        }
+                    }
+                }
+            } else {
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'.') {
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    i += 1;
+                    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if matches!(bytes.get(i), Some(b'j' | b'J')) {
+                    i += 1;
+                }
+            }
+            if bytes
+                .get(i)
+                .is_some_and(|&next| next.is_ascii_alphabetic() || next == b'_')
+            {
+                return false;
+            }
+            continue;
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
@@ -831,6 +885,9 @@ mod tests {
     #[test]
     fn short_circuit_agrees_with_full_lexer_on_flat_and_nested_sources() {
         assert!(can_short_circuit_nesting_scan(&"x = 1\n".repeat(1_000)));
+        assert!(can_short_circuit_nesting_scan(
+            "x = 1.5e-3 + 2j + 0x1a + 0o755 + 0b1010\n"
+        ));
         assert_eq!(
             nesting_bound_exceeded(&"x = 1\n".repeat(1_000), Mode::Module, 200),
             None
@@ -855,6 +912,13 @@ mod tests {
             "x = 1 + 2\n",
             "x = \\\n    1\n",
             "x = 1\r\n",
+            "x = 0o1else\n",
+            "x = 1e5else\n",
+            "x = 1jelse\n",
+            "x = 0x1not\n",
+            "x = 0x1else\n",
+            "x = 0b1else\n",
+            "x = 0x1.0else\n",
         ] {
             assert!(
                 !can_short_circuit_nesting_scan(nested),

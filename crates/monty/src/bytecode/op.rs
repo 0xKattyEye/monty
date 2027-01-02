@@ -934,7 +934,7 @@ impl Opcode {
     #[must_use]
     pub fn stack_effect(self, operand: Operand<'_>) -> i32 {
         const OPCODE_COUNT: usize = Opcode::LoadLazyImport as usize + 1;
-        debug_assert_eq!(
+        assert_eq!(
             self.operand_shape(),
             operand.shape(),
             "wrong operand shape for {self:?}"
@@ -966,261 +966,259 @@ impl Opcode {
             ImportStar,
             Yield,
         }
-        use Effect as E;
-        use Opcode as O;
         const TABLE: [Effect; OPCODE_COUNT] = {
-            let mut t = [E::Fixed(0); OPCODE_COUNT];
-            t[O::Pop as usize] = E::Fixed(-1);
-            t[O::Dup as usize] = E::Fixed(1);
-            t[O::Dup2 as usize] = E::Fixed(2);
-            t[O::LoadNone as usize] = E::Fixed(1);
-            t[O::LoadTrue as usize] = E::Fixed(1);
-            t[O::LoadFalse as usize] = E::Fixed(1);
-            t[O::BuildCell as usize] = E::Fixed(1);
-            t[O::LoadLocal0 as usize] = E::Fixed(1);
-            t[O::LoadLocal1 as usize] = E::Fixed(1);
-            t[O::LoadLocal2 as usize] = E::Fixed(1);
-            t[O::LoadLocal3 as usize] = E::Fixed(1);
-            t[O::BinaryAdd as usize] = E::Fixed(-1);
-            t[O::BinarySub as usize] = E::Fixed(-1);
-            t[O::BinaryMul as usize] = E::Fixed(-1);
-            t[O::BinaryDiv as usize] = E::Fixed(-1);
-            t[O::BinaryFloorDiv as usize] = E::Fixed(-1);
-            t[O::BinaryMod as usize] = E::Fixed(-1);
-            t[O::BinaryPow as usize] = E::Fixed(-1);
-            t[O::BinaryAnd as usize] = E::Fixed(-1);
-            t[O::BinaryOr as usize] = E::Fixed(-1);
-            t[O::BinaryXor as usize] = E::Fixed(-1);
-            t[O::BinaryLShift as usize] = E::Fixed(-1);
-            t[O::BinaryRShift as usize] = E::Fixed(-1);
-            t[O::BinaryMatMul as usize] = E::Fixed(-1);
-            t[O::CompareEq as usize] = E::Fixed(-1);
-            t[O::CompareNe as usize] = E::Fixed(-1);
-            t[O::CompareLt as usize] = E::Fixed(-1);
-            t[O::CompareLe as usize] = E::Fixed(-1);
-            t[O::CompareGt as usize] = E::Fixed(-1);
-            t[O::CompareGe as usize] = E::Fixed(-1);
-            t[O::CompareIs as usize] = E::Fixed(-1);
-            t[O::CompareIsNot as usize] = E::Fixed(-1);
-            t[O::CompareIn as usize] = E::Fixed(-1);
-            t[O::CompareNotIn as usize] = E::Fixed(-1);
-            t[O::InplaceAdd as usize] = E::Fixed(-1);
-            t[O::InplaceSub as usize] = E::Fixed(-1);
-            t[O::InplaceMul as usize] = E::Fixed(-1);
-            t[O::InplaceDiv as usize] = E::Fixed(-1);
-            t[O::InplaceFloorDiv as usize] = E::Fixed(-1);
-            t[O::InplaceMod as usize] = E::Fixed(-1);
-            t[O::InplacePow as usize] = E::Fixed(-1);
-            t[O::InplaceAnd as usize] = E::Fixed(-1);
-            t[O::InplaceOr as usize] = E::Fixed(-1);
-            t[O::InplaceXor as usize] = E::Fixed(-1);
-            t[O::InplaceLShift as usize] = E::Fixed(-1);
-            t[O::InplaceRShift as usize] = E::Fixed(-1);
-            t[O::BuildSlice as usize] = E::Fixed(-2);
-            t[O::ListExtend as usize] = E::Fixed(-1);
-            t[O::BinarySubscr as usize] = E::Fixed(-1);
-            t[O::StoreSubscr as usize] = E::Fixed(-3);
-            t[O::DeleteSubscr as usize] = E::Fixed(-2);
-            t[O::Raise as usize] = E::Fixed(-1);
-            t[O::RaiseFrom as usize] = E::Fixed(-2);
-            t[O::ReturnValue as usize] = E::Fixed(-1);
-            t[O::LoadSmallInt as usize] = E::Fixed(1);
-            t[O::LoadLocal as usize] = E::Fixed(1);
-            t[O::StoreLocal as usize] = E::Fixed(-1);
-            t[O::ListAppend as usize] = E::Fixed(-1);
-            t[O::SetAdd as usize] = E::Fixed(-1);
-            t[O::DictSetItem as usize] = E::Fixed(-2);
-            t[O::DictUpdate as usize] = E::Fixed(-1);
-            t[O::SetExtend as usize] = E::Fixed(-1);
-            t[O::MatchClass as usize] = E::Fixed(1);
-            t[O::MatchAttr as usize] = E::Fixed(2);
-            t[O::BeforeWith as usize] = E::Fixed(1);
-            t[O::WithExceptStart as usize] = E::Fixed(1);
-            t[O::LoadConst as usize] = E::Fixed(1);
-            t[O::LoadModule as usize] = E::Fixed(1);
-            t[O::LoadLazyImport as usize] = E::Fixed(1);
-            t[O::LoadLocalW as usize] = E::Fixed(1);
-            t[O::LoadGlobal as usize] = E::Fixed(1);
-            t[O::LoadCell as usize] = E::Fixed(1);
-            t[O::PrepareCallAttr as usize] = E::Fixed(1);
-            t[O::StoreLocalW as usize] = E::Fixed(-1);
-            t[O::StoreGlobal as usize] = E::Fixed(-1);
-            t[O::StoreCell as usize] = E::Fixed(-1);
-            t[O::StoreAttr as usize] = E::Fixed(-2);
-            t[O::DictMerge as usize] = E::Fixed(-1);
-            t[O::MethodDictMerge as usize] = E::Fixed(-1);
-            t[O::LoadGlobalCallable as usize] = E::Fixed(1);
-            t[O::LoadName as usize] = E::Fixed(1);
-            t[O::StoreName as usize] = E::Fixed(-1);
-            t[O::MatchShape as usize] = E::Fixed(1);
-            t[O::JumpIfTrue as usize] = E::Fixed(-1);
-            t[O::JumpIfFalse as usize] = E::Fixed(-1);
-            t[O::JumpIfTrueOrPop as usize] = E::Fixed(-1);
-            t[O::JumpIfFalseOrPop as usize] = E::Fixed(-1);
-            t[O::ForIter as usize] = E::Fixed(1);
+            let mut t = [Effect::Fixed(0); OPCODE_COUNT];
+            t[Opcode::Pop as usize] = Effect::Fixed(-1);
+            t[Opcode::Dup as usize] = Effect::Fixed(1);
+            t[Opcode::Dup2 as usize] = Effect::Fixed(2);
+            t[Opcode::LoadNone as usize] = Effect::Fixed(1);
+            t[Opcode::LoadTrue as usize] = Effect::Fixed(1);
+            t[Opcode::LoadFalse as usize] = Effect::Fixed(1);
+            t[Opcode::BuildCell as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocal0 as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocal1 as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocal2 as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocal3 as usize] = Effect::Fixed(1);
+            t[Opcode::BinaryAdd as usize] = Effect::Fixed(-1);
+            t[Opcode::BinarySub as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryMul as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryDiv as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryFloorDiv as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryMod as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryPow as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryAnd as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryOr as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryXor as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryLShift as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryRShift as usize] = Effect::Fixed(-1);
+            t[Opcode::BinaryMatMul as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareEq as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareNe as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareLt as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareLe as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareGt as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareGe as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareIs as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareIsNot as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareIn as usize] = Effect::Fixed(-1);
+            t[Opcode::CompareNotIn as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceAdd as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceSub as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceMul as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceDiv as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceFloorDiv as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceMod as usize] = Effect::Fixed(-1);
+            t[Opcode::InplacePow as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceAnd as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceOr as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceXor as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceLShift as usize] = Effect::Fixed(-1);
+            t[Opcode::InplaceRShift as usize] = Effect::Fixed(-1);
+            t[Opcode::BuildSlice as usize] = Effect::Fixed(-2);
+            t[Opcode::ListExtend as usize] = Effect::Fixed(-1);
+            t[Opcode::BinarySubscr as usize] = Effect::Fixed(-1);
+            t[Opcode::StoreSubscr as usize] = Effect::Fixed(-3);
+            t[Opcode::DeleteSubscr as usize] = Effect::Fixed(-2);
+            t[Opcode::Raise as usize] = Effect::Fixed(-1);
+            t[Opcode::RaiseFrom as usize] = Effect::Fixed(-2);
+            t[Opcode::ReturnValue as usize] = Effect::Fixed(-1);
+            t[Opcode::LoadSmallInt as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocal as usize] = Effect::Fixed(1);
+            t[Opcode::StoreLocal as usize] = Effect::Fixed(-1);
+            t[Opcode::ListAppend as usize] = Effect::Fixed(-1);
+            t[Opcode::SetAdd as usize] = Effect::Fixed(-1);
+            t[Opcode::DictSetItem as usize] = Effect::Fixed(-2);
+            t[Opcode::DictUpdate as usize] = Effect::Fixed(-1);
+            t[Opcode::SetExtend as usize] = Effect::Fixed(-1);
+            t[Opcode::MatchClass as usize] = Effect::Fixed(1);
+            t[Opcode::MatchAttr as usize] = Effect::Fixed(2);
+            t[Opcode::BeforeWith as usize] = Effect::Fixed(1);
+            t[Opcode::WithExceptStart as usize] = Effect::Fixed(1);
+            t[Opcode::LoadConst as usize] = Effect::Fixed(1);
+            t[Opcode::LoadModule as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLazyImport as usize] = Effect::Fixed(1);
+            t[Opcode::LoadLocalW as usize] = Effect::Fixed(1);
+            t[Opcode::LoadGlobal as usize] = Effect::Fixed(1);
+            t[Opcode::LoadCell as usize] = Effect::Fixed(1);
+            t[Opcode::PrepareCallAttr as usize] = Effect::Fixed(1);
+            t[Opcode::StoreLocalW as usize] = Effect::Fixed(-1);
+            t[Opcode::StoreGlobal as usize] = Effect::Fixed(-1);
+            t[Opcode::StoreCell as usize] = Effect::Fixed(-1);
+            t[Opcode::StoreAttr as usize] = Effect::Fixed(-2);
+            t[Opcode::DictMerge as usize] = Effect::Fixed(-1);
+            t[Opcode::MethodDictMerge as usize] = Effect::Fixed(-1);
+            t[Opcode::LoadGlobalCallable as usize] = Effect::Fixed(1);
+            t[Opcode::LoadName as usize] = Effect::Fixed(1);
+            t[Opcode::StoreName as usize] = Effect::Fixed(-1);
+            t[Opcode::MatchShape as usize] = Effect::Fixed(1);
+            t[Opcode::JumpIfTrue as usize] = Effect::Fixed(-1);
+            t[Opcode::JumpIfFalse as usize] = Effect::Fixed(-1);
+            t[Opcode::JumpIfTrueOrPop as usize] = Effect::Fixed(-1);
+            t[Opcode::JumpIfFalseOrPop as usize] = Effect::Fixed(-1);
+            t[Opcode::ForIter as usize] = Effect::Fixed(1);
 
-            t[O::CallFunction as usize] = E::CallFunction;
-            t[O::CallFunctionExtended as usize] = E::CallFunctionExtended;
-            t[O::FormatValue as usize] = E::FormatValue;
-            t[O::UnpackSequence as usize] = E::UnpackSequence;
-            t[O::Assert as usize] = E::Assert;
-            t[O::AssertFailed as usize] = E::AssertFailed;
-            t[O::BuildList as usize] = E::BuildSeq;
-            t[O::BuildTuple as usize] = E::BuildSeq;
-            t[O::BuildSet as usize] = E::BuildSeq;
-            t[O::BuildFString as usize] = E::BuildSeq;
-            t[O::BuildDict as usize] = E::BuildDict;
-            t[O::UnpackEx as usize] = E::UnpackEx;
-            t[O::CallBuiltinFunction as usize] = E::CallBuiltin;
-            t[O::CallBuiltinType as usize] = E::CallBuiltin;
-            t[O::MakeFunction as usize] = E::MakeFunction;
-            t[O::CallPreparedAttrExtended as usize] = E::CallPreparedAttrExtended;
-            t[O::CallAttr as usize] = E::CallAttr;
-            t[O::CallAttrExtended as usize] = E::CallAttrExtended;
-            t[O::MakeClosure as usize] = E::MakeClosure;
-            t[O::CallFunctionKw as usize] = E::CallKw;
-            t[O::CallAttrKw as usize] = E::CallAttrKw;
-            t[O::CallPreparedAttr as usize] = E::CallPreparedAttr;
-            t[O::MatchKeys as usize] = E::MatchKeys;
-            t[O::ImportStar as usize] = E::ImportStar;
-            t[O::Yield as usize] = E::Yield;
+            t[Opcode::CallFunction as usize] = Effect::CallFunction;
+            t[Opcode::CallFunctionExtended as usize] = Effect::CallFunctionExtended;
+            t[Opcode::FormatValue as usize] = Effect::FormatValue;
+            t[Opcode::UnpackSequence as usize] = Effect::UnpackSequence;
+            t[Opcode::Assert as usize] = Effect::Assert;
+            t[Opcode::AssertFailed as usize] = Effect::AssertFailed;
+            t[Opcode::BuildList as usize] = Effect::BuildSeq;
+            t[Opcode::BuildTuple as usize] = Effect::BuildSeq;
+            t[Opcode::BuildSet as usize] = Effect::BuildSeq;
+            t[Opcode::BuildFString as usize] = Effect::BuildSeq;
+            t[Opcode::BuildDict as usize] = Effect::BuildDict;
+            t[Opcode::UnpackEx as usize] = Effect::UnpackEx;
+            t[Opcode::CallBuiltinFunction as usize] = Effect::CallBuiltin;
+            t[Opcode::CallBuiltinType as usize] = Effect::CallBuiltin;
+            t[Opcode::MakeFunction as usize] = Effect::MakeFunction;
+            t[Opcode::CallPreparedAttrExtended as usize] = Effect::CallPreparedAttrExtended;
+            t[Opcode::CallAttr as usize] = Effect::CallAttr;
+            t[Opcode::CallAttrExtended as usize] = Effect::CallAttrExtended;
+            t[Opcode::MakeClosure as usize] = Effect::MakeClosure;
+            t[Opcode::CallFunctionKw as usize] = Effect::CallKw;
+            t[Opcode::CallAttrKw as usize] = Effect::CallAttrKw;
+            t[Opcode::CallPreparedAttr as usize] = Effect::CallPreparedAttr;
+            t[Opcode::MatchKeys as usize] = Effect::MatchKeys;
+            t[Opcode::ImportStar as usize] = Effect::ImportStar;
+            t[Opcode::Yield as usize] = Effect::Yield;
             t
         };
 
         match TABLE[self as usize] {
-            E::Fixed(n) => i32::from(n),
-            E::CallFunction => {
+            Effect::Fixed(n) => i32::from(n),
+            Effect::CallFunction => {
                 let Operand::U8(arg_count) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -i32::from(arg_count)
             }
-            E::CallFunctionExtended => {
+            Effect::CallFunctionExtended => {
                 let Operand::U8(flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -(1 + i32::from(flags & 0x01))
             }
-            E::FormatValue => {
+            Effect::FormatValue => {
                 let Operand::U8(flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 if flags & FORMAT_VALUE_HAS_SPEC != 0 { -1 } else { 0 }
             }
-            E::UnpackSequence => {
+            Effect::UnpackSequence => {
                 let Operand::U8(n) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 i32::from(n) - 1
             }
-            E::Assert => {
+            Effect::Assert => {
                 let Operand::U8(flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -1 - i32::from(flags & ASSERT_CMP_FLAG != 0) - i32::from(flags & ASSERT_CHECKED != 0)
             }
-            E::AssertFailed => {
+            Effect::AssertFailed => {
                 let Operand::U8(flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 if flags & ASSERT_CMP_FLAG != 0 { -3 } else { -2 }
             }
-            E::BuildSeq => {
+            Effect::BuildSeq => {
                 let Operand::U16(n) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 1 - i32::from(n)
             }
-            E::BuildDict => {
+            Effect::BuildDict => {
                 let Operand::U16(n) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 1 - 2 * i32::from(n)
             }
-            E::UnpackEx => {
+            Effect::UnpackEx => {
                 let Operand::U8U8(before, after) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 i32::from(before) + i32::from(after)
             }
-            E::CallBuiltin => {
+            Effect::CallBuiltin => {
                 let Operand::U8U8(_, arg_count) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 1 - i32::from(arg_count)
             }
-            E::MakeFunction => {
+            Effect::MakeFunction => {
                 let Operand::U16U8(_, defaults) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 1 - i32::from(defaults)
             }
-            E::CallPreparedAttrExtended => {
+            Effect::CallPreparedAttrExtended => {
                 let Operand::U16U8(_, flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -(3 + i32::from(flags & 1))
             }
-            E::CallAttr => {
+            Effect::CallAttr => {
                 let Operand::U16U8(_, arg_count) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -i32::from(arg_count)
             }
-            E::CallAttrExtended => {
+            Effect::CallAttrExtended => {
                 let Operand::U16U8(_, flags) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 -(1 + i32::from(flags & 0x01))
             }
-            E::MakeClosure => {
+            Effect::MakeClosure => {
                 let Operand::U16U8U8(_, defaults, cells) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 1 - i32::from(defaults) - i32::from(cells)
             }
-            E::CallKw => {
+            Effect::CallKw => {
                 let Operand::CallKw { pos_count, kwname_ids } = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 let kw_count = i32::try_from(kwname_ids.len()).expect("keyword count exceeds i32");
                 -(i32::from(pos_count) + kw_count)
             }
-            E::CallAttrKw => {
+            Effect::CallAttrKw => {
                 let Operand::CallAttrKw {
                     pos_count, kwname_ids, ..
                 } = operand
                 else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 let kw_count = i32::try_from(kwname_ids.len()).expect("keyword count exceeds i32");
                 -(i32::from(pos_count) + kw_count)
             }
-            E::CallPreparedAttr => {
+            Effect::CallPreparedAttr => {
                 let Operand::CallAttrKw {
                     pos_count, kwname_ids, ..
                 } = operand
                 else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 let kw_count = i32::try_from(kwname_ids.len()).expect("keyword count exceeds i32");
                 -(i32::from(pos_count) + kw_count + 1)
             }
-            E::MatchKeys => {
+            Effect::MatchKeys => {
                 let Operand::U8(mode) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 if mode == MATCH_KEYS_REST { -1 } else { 2 }
             }
-            E::ImportStar => {
+            Effect::ImportStar => {
                 let Operand::U8(mode) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 if mode == IMPORT_STAR_BIND { -2 } else { 1 }
             }
-            E::Yield => {
+            Effect::Yield => {
                 let Operand::U8(mode) = operand else {
-                    unreachable!("validated by debug_assert_eq!")
+                    unreachable!("validated by assert_eq!")
                 };
                 if mode == YIELD_FROM { -1 } else { 0 }
             }
@@ -1311,5 +1309,11 @@ mod tests {
             };
             let _ = opcode.stack_effect(operand);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong operand shape")]
+    fn stack_effect_panics_on_mismatched_operand_shape() {
+        let _ = Opcode::Pop.stack_effect(Operand::U8(0));
     }
 }

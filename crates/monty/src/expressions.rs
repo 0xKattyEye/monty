@@ -75,28 +75,39 @@ pub enum CaptureSource {
 /// `opt_namespace_id` is stored as separate `NamespaceId` + `bool` fields so
 /// `Identifier` packs into 20 bytes (all 65,536 `u16` slots remain valid, while
 /// avoiding 4-byte `Option<u16>` padding).
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct Identifier {
-    #[serde(rename = "P")]
     pub position: CodeRange,
     /// Interned name ID - look up in Interns to get the actual string.
-    #[serde(rename = "N")]
     pub name_id: StringId,
-    #[serde(rename = "I", serialize_with = "serialize_opt_namespace_id")]
     opt_namespace_id: NamespaceId,
-    #[serde(skip)]
     has_namespace_id: bool,
     /// Which namespace this identifier refers to (determined at prepare time)
-    #[serde(rename = "S")]
     pub scope: NameScope,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde `serialize_with` passes `&FieldType`"
-)]
-fn serialize_opt_namespace_id<S: serde::Serializer>(id: &NamespaceId, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_some(id)
+impl serde::Serialize for Identifier {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct SerializedIdentifier<'a> {
+            #[serde(rename = "P")]
+            position: CodeRange,
+            #[serde(rename = "N")]
+            name_id: StringId,
+            #[serde(rename = "I")]
+            opt_namespace_id: Option<NamespaceId>,
+            #[serde(rename = "S")]
+            scope: NameScope,
+        }
+
+        SerializedIdentifier {
+            position: self.position,
+            name_id: self.name_id,
+            opt_namespace_id: self.has_namespace_id.then_some(self.opt_namespace_id),
+            scope: self.scope,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for Identifier {
@@ -1253,5 +1264,33 @@ impl CmpOperator {
     /// `AssertFailed` flags operand (see `bytecode::op::assert_flags`).
     pub const fn as_operand(self) -> u8 {
         self as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::namespace::NamespaceId;
+
+    #[test]
+    fn identifier_serde_roundtrips_unresolved_and_resolved_namespace_ids() {
+        let unresolved = Identifier::new(StringId::new(3), CodeRange::new(1.into(), 4.into()));
+        let unresolved_json = serde_json::to_value(unresolved).unwrap();
+        assert!(unresolved_json["I"].is_null());
+        let decoded_unresolved: Identifier = serde_json::from_value(unresolved_json).unwrap();
+        assert!(!decoded_unresolved.has_namespace_id);
+
+        let ns = NamespaceId::new(7).unwrap();
+        let resolved = Identifier::new_with_scope(
+            StringId::new(3),
+            CodeRange::new(1.into(), 4.into()),
+            ns,
+            NameScope::Local,
+        );
+        let resolved_json = serde_json::to_value(resolved).unwrap();
+        assert_eq!(resolved_json["I"], 7);
+        let decoded_resolved: Identifier = serde_json::from_value(resolved_json).unwrap();
+        assert!(decoded_resolved.has_namespace_id);
+        assert_eq!(decoded_resolved.namespace_id(), ns);
     }
 }
