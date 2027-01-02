@@ -422,3 +422,158 @@ for args in ((b'pw', b'salt', 2), (b'pw', b'salt', 3, 40)):
         assert False, 'expected ValueError'
     except ValueError:
         pass
+
+
+# === __index__ protocol on integer parameters ===
+class _Index:
+    def __init__(self, value: int, side_effect=None) -> None:
+        self.value = value
+        self.side_effect = side_effect
+
+    def __index__(self) -> int:
+        if self.side_effect is not None:
+            self.side_effect()
+        return self.value
+
+
+class _BadIndex:
+    def __index__(self) -> float:
+        return 1.5
+
+
+assert (
+    hashlib.blake2b(
+        b'abc',
+        digest_size=_Index(32),
+        key=b'k',
+        salt=b's',
+        person=b'p',
+        fanout=_Index(2),
+        depth=_Index(3),
+        leaf_size=_Index(16),
+        node_offset=_Index(4),
+        node_depth=_Index(1),
+        inner_size=_Index(8),
+    ).hexdigest()
+    == hashlib.blake2b(
+        b'abc',
+        digest_size=32,
+        key=b'k',
+        salt=b's',
+        person=b'p',
+        fanout=2,
+        depth=3,
+        leaf_size=16,
+        node_offset=4,
+        node_depth=1,
+        inner_size=8,
+    ).hexdigest()
+)
+
+assert (
+    hashlib.blake2s(
+        b'abc',
+        digest_size=_Index(16),
+        fanout=_Index(2),
+        depth=_Index(2),
+        leaf_size=_Index(8),
+        node_offset=_Index(3),
+        node_depth=_Index(1),
+        inner_size=_Index(4),
+    ).hexdigest()
+    == hashlib.blake2s(
+        b'abc',
+        digest_size=16,
+        fanout=2,
+        depth=2,
+        leaf_size=8,
+        node_offset=3,
+        node_depth=1,
+        inner_size=4,
+    ).hexdigest()
+)
+
+assert hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', _Index(2), _Index(16)) == hashlib.pbkdf2_hmac(
+    'sha256', b'pw', b'salt', 2, 16
+)
+assert hashlib.shake_128(b'abc').digest(_Index(4)) == hashlib.shake_128(b'abc').digest(4)
+assert hashlib.shake_128(b'abc').hexdigest(_Index(4)) == hashlib.shake_128(b'abc').hexdigest(4)
+
+
+# Buffer exports stay pinned across __index__ callbacks, so in-place mutations are visible and resizes fail.
+def _mutate_pw_x() -> None:
+    _pw[0] = ord('X')
+
+
+def _mutate_pw_y() -> None:
+    _pw[0] = ord('Y')
+
+
+def _mutate_key_z() -> None:
+    _key[0] = ord('Z')
+
+
+_pw = bytearray(b'pw')
+assert hashlib.pbkdf2_hmac('sha256', _pw, b'salt', _Index(2, _mutate_pw_x), _Index(16)) == hashlib.pbkdf2_hmac(
+    'sha256', b'Xw', b'salt', 2, 16
+)
+assert hashlib.pbkdf2_hmac('sha256', _pw, b'salt', 2, _Index(16, _mutate_pw_y)) == hashlib.pbkdf2_hmac(
+    'sha256', b'Yw', b'salt', 2, 16
+)
+
+_key = bytearray(b'ab')
+assert (
+    hashlib.blake2b(key=_key, digest_size=_Index(16), fanout=_Index(2, _mutate_key_z)).hexdigest()
+    == hashlib.blake2b(key=b'Zb', digest_size=16, fanout=2).hexdigest()
+)
+
+
+def _resize_key() -> None:
+    _key.append(ord('!'))
+
+
+def _resize_pw() -> None:
+    _pw.append(ord('!'))
+
+
+raises(
+    BufferError,
+    lambda: hashlib.blake2b(key=_key, inner_size=_Index(4, _resize_key)),
+    'Existing exports of data: object cannot be re-sized',
+)
+raises(
+    BufferError,
+    lambda: hashlib.pbkdf2_hmac('sha256', _pw, b'salt', 2, _Index(16, _resize_pw)),
+    'Existing exports of data: object cannot be re-sized',
+)
+
+# Overflow, negative, and bad-return errors through __index__
+raises(OverflowError, lambda: hashlib.blake2b(digest_size=_Index(2**70)), 'Python int too large to convert to C int')
+raises(ValueError, lambda: hashlib.blake2b(leaf_size=_Index(-1)), 'Cannot convert negative int')
+raises(OverflowError, lambda: hashlib.blake2b(leaf_size=_Index(2**64)), 'Python int too large for C unsigned long')
+raises(ValueError, lambda: hashlib.blake2b(node_offset=_Index(-1)), 'Cannot convert negative int')
+raises(
+    OverflowError,
+    lambda: hashlib.blake2b(node_offset=_Index(2**64)),
+    'Python int too large for C unsigned long long',
+)
+raises(
+    OverflowError,
+    lambda: hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', _Index(2**63)),
+    'Python int too large to convert to C long',
+)
+raises(
+    OverflowError,
+    lambda: hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', 1, _Index(2**63)),
+    'Python int too large to convert to C long',
+)
+raises(
+    TypeError,
+    lambda: hashlib.blake2b(digest_size=_BadIndex()),
+    '_BadIndex.__index__() must return an int, not float',
+)
+raises(
+    TypeError,
+    lambda: hashlib.pbkdf2_hmac('sha256', b'pw', b'salt', _BadIndex()),
+    '_BadIndex.__index__() must return an int, not float',
+)

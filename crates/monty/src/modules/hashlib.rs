@@ -601,32 +601,56 @@ pub(crate) fn blake2_init(kind: Blake2Kind, vm: &mut VM<'_>, args: ArgValues) ->
     Ok(hash.allocate(vm.heap))
 }
 
+/// Resolves an integer argument through `__index__` when it is not already an
+/// `int`, `bool`, or `LongInt`, passing the borrowed integer to `convert`.
+fn with_index_value<T>(
+    value: &Value,
+    vm: &mut VM<'_>,
+    convert: impl FnOnce(&Value, &VM<'_>) -> RunResult<T>,
+) -> RunResult<T> {
+    match value {
+        Value::Bool(_) | Value::Int(_) => convert(value, vm),
+        _ if value.as_long_int(vm).is_some() => convert(value, vm),
+        _ => {
+            let Some(index) = value.py_index_impl_sync(vm)? else {
+                return Err(ExcType::type_error_not_integer(&value.py_type_name(vm)));
+            };
+            defer_drop!(index, vm);
+            convert(index, vm)
+        }
+    }
+}
+
 /// Argument Clinic's `int` converter: a C `int`, overflowing with
 /// `PyLong_AsInt`'s message.
-fn c_int(value: &Value, vm: &VM<'_>) -> RunResult<i32> {
-    match value {
+fn c_int(value: &Value, vm: &mut VM<'_>) -> RunResult<i32> {
+    with_index_value(value, vm, |value, vm| match value {
         Value::Bool(b) => Ok(i32::from(*b)),
         Value::Int(i) => i32::try_from(*i).map_err(|_| overflow_error("Python int too large to convert to C int")),
-        _ if value.as_long_int(vm).is_some() => Err(overflow_error("Python int too large to convert to C int")),
-        _ => Err(ExcType::type_error_not_integer(&value.py_type_name(vm))),
-    }
+        _ => value
+            .as_long_int(vm)
+            .and_then(ToPrimitive::to_i32)
+            .ok_or_else(|| overflow_error("Python int too large to convert to C int")),
+    })
 }
 
 /// Argument Clinic's `long` converter: a C `long`, overflowing with
 /// `PyLong_AsLong`'s message.
-fn c_long(value: &Value, vm: &VM<'_>) -> RunResult<i64> {
-    match value {
+fn c_long(value: &Value, vm: &mut VM<'_>) -> RunResult<i64> {
+    with_index_value(value, vm, |value, vm| match value {
         Value::Bool(b) => Ok(i64::from(*b)),
         Value::Int(i) => Ok(*i),
-        _ if value.as_long_int(vm).is_some() => Err(ExcType::overflow_c_long()),
-        _ => Err(ExcType::type_error_not_integer(&value.py_type_name(vm))),
-    }
+        _ => value
+            .as_long_int(vm)
+            .and_then(ToPrimitive::to_i64)
+            .ok_or_else(ExcType::overflow_c_long),
+    })
 }
 
 /// Argument Clinic's `unsigned_long` / `unsigned_long_long` converters,
 /// which reject a negative int before checking the width named by `c_type`.
-fn c_unsigned(value: &Value, c_type: &str, vm: &VM<'_>) -> RunResult<u64> {
-    match value {
+fn c_unsigned(value: &Value, c_type: &str, vm: &mut VM<'_>) -> RunResult<u64> {
+    with_index_value(value, vm, |value, vm| match value {
         Value::Bool(b) => Ok(u64::from(*b)),
         Value::Int(i) => u64::try_from(*i).map_err(|_| ExcType::value_error_negative_int()),
         _ => match value.as_long_int(vm) {
@@ -636,7 +660,7 @@ fn c_unsigned(value: &Value, c_type: &str, vm: &VM<'_>) -> RunResult<u64> {
                 .ok_or_else(|| overflow_error(format!("Python int too large for C {c_type}"))),
             None => Err(ExcType::type_error_not_integer(&value.py_type_name(vm))),
         },
-    }
+    })
 }
 
 /// An `OverflowError` with a custom message.
@@ -678,8 +702,12 @@ fn call_pbkdf2_hmac(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     defer_drop!(salt, vm);
     defer_drop!(iterations, vm);
     defer_drop!(dklen, vm);
-    let password = password.try_as_buffer(vm)?;
-    let salt = salt.try_as_buffer(vm)?;
+    // CPython holds buffer exports across `iterations` and `dklen` conversions,
+    // which can run Python via `__index__`.
+    let password_export = password.export_buffer(vm)?;
+    defer_drop!(password_export, vm);
+    let salt_export = salt.export_buffer(vm)?;
+    defer_drop!(salt_export, vm);
     let iterations = c_long(iterations, vm)?;
     let name = hash_name.as_str(vm);
     let algorithm = HashAlgorithm::from_name(name).ok_or_else(|| unsupported_hash_type(name))?;
@@ -704,6 +732,8 @@ fn call_pbkdf2_hmac(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
         return Err(ExcType::value_error("[Provider routines] xof digests not allowed"));
     }
     vm.heap.tracker().check_allocation(dklen)?;
+    let password = password.try_as_buffer(vm)?;
+    let salt = salt.try_as_buffer(vm)?;
     let key = pbkdf2(algorithm, password, salt, iterations, dklen, vm.heap.tracker())?;
     Ok(Bytes::allocate(key, vm.heap))
 }
