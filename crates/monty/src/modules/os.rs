@@ -229,14 +229,6 @@ fn walk(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     )
 }
 
-/// `os.urandom(size, /)` argument shape: clinic-parsed, positional-only.
-#[derive(FromArgs)]
-#[from_args(name = "urandom")]
-struct UrandomFnArgs {
-    #[from_args(pos_only)]
-    size: Value,
-}
-
 /// Implementation of `os.urandom(size)`: asks the host for `size` bytes of
 /// entropy. `size` is checked here so a negative count never reaches a
 /// handler, and checked against the memory limit before the call so an
@@ -244,7 +236,9 @@ struct UrandomFnArgs {
 /// still cap it themselves). The reply must be exactly `size` bytes,
 /// enforced by [`PreConversionEffect::UrandomLength`] before it is converted.
 fn urandom(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
-    let UrandomFnArgs { size } = UrandomFnArgs::from_args(args, vm)?;
+    // `METH_O` in CPython (`posix.urandom`): keywords are refused wholesale, before arity.
+    let name = "posix.urandom";
+    let size = args.reject_kwargs(name, vm.heap)?.get_one_arg(name, vm.heap)?;
     defer_drop!(size, vm);
     let size = size.as_int_with_overflow(vm, ExcType::overflow_c_ssize_t)?;
     if size < 0 {

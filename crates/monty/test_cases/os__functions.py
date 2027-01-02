@@ -352,11 +352,36 @@ except TypeError as e:
     assert str(e) == 'replace() takes exactly 2 positional arguments (3 given)'
 
 # === urandom argument errors raise before any host call ===
+# CPython exposes `os.urandom` directly from the C `posix` / `nt` module
+# (`METH_O`), so keywords are rejected wholesale before arity and the error
+# names `posix.urandom` on POSIX (matching Monty) or `nt.urandom` on Windows.
+_urandom_name = 'nt.urandom' if sys.platform == 'win32' else 'posix.urandom'
+for _call in [
+    lambda: os.urandom(size=1),
+    lambda: os.urandom(1, foo=2),
+    lambda: os.urandom(foo=1),
+]:
+    try:
+        _call()
+        assert False, 'expected TypeError'
+    except TypeError as exc:
+        assert str(exc) == f'{_urandom_name}() takes no keyword arguments'
+for _call, _given in [(lambda: os.urandom(), 0), (lambda: os.urandom(1, 2), 2)]:
+    try:
+        _call()
+        assert False, 'expected TypeError'
+    except TypeError as exc:
+        assert str(exc) == f'{_urandom_name}() takes exactly one argument ({_given} given)'
 try:
     os.urandom(-1)
     assert False, 'expected ValueError'
 except ValueError as exc:
     assert str(exc) == 'size cannot be negative'
+try:
+    os.urandom(2**63)
+    assert False, 'expected OverflowError'
+except OverflowError as exc:
+    assert str(exc) == 'Python int too large to convert to C ssize_t'
 try:
     os.urandom(1.5)
     assert False, 'expected TypeError'
