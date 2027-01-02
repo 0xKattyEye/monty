@@ -89,7 +89,7 @@ pub struct Identifier {
 impl serde::Serialize for Identifier {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(serde::Serialize)]
-        struct SerializedIdentifier<'a> {
+        struct SerializedIdentifier {
             #[serde(rename = "P")]
             position: CodeRange,
             #[serde(rename = "N")]
@@ -1274,19 +1274,19 @@ mod tests {
 
     #[test]
     fn identifier_serde_roundtrips_unresolved_and_resolved_namespace_ids() {
-        let unresolved = Identifier::new(StringId::new(3), CodeRange::new(1.into(), 4.into()));
+        let pos = CodeRange {
+            filename: StringId::from_index(0),
+            start_byte: 1,
+            end_byte: 4,
+        };
+        let unresolved = Identifier::new(StringId::from_index(3), pos);
         let unresolved_json = serde_json::to_value(unresolved).unwrap();
         assert!(unresolved_json["I"].is_null());
         let decoded_unresolved: Identifier = serde_json::from_value(unresolved_json).unwrap();
         assert!(!decoded_unresolved.has_namespace_id);
 
         let ns = NamespaceId::new(7).unwrap();
-        let resolved = Identifier::new_with_scope(
-            StringId::new(3),
-            CodeRange::new(1.into(), 4.into()),
-            ns,
-            NameScope::Local,
-        );
+        let resolved = Identifier::new_with_scope(StringId::from_index(3), pos, ns, NameScope::Local);
         let resolved_json = serde_json::to_value(resolved).unwrap();
         assert_eq!(resolved_json["I"], 7);
         let decoded_resolved: Identifier = serde_json::from_value(resolved_json).unwrap();
