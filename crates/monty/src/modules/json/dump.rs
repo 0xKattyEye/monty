@@ -5,7 +5,9 @@
 //! the whole document first and hands it to the file object in one write
 //! (see [`FileTarget`]).
 
-use std::fmt::{self, Write};
+use std::{borrow::Cow, fmt::Write, mem::ManuallyDrop, str};
+
+use smallvec::SmallVec;
 
 use super::fp::FileTarget;
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
     py_value::PyValue,
     sorting::{apply_permutation, sort_indices},
     string_builder::StringBuilder,
-    types::{Dict, PyTrait, TypeRef, sequence::SequenceItems},
+    types::{Dict, LongInt, PyTrait, TypeRef, hash_table::TableScan, long_int::PyInt, sequence::SequenceItems},
     value::Value,
 };
 
@@ -29,8 +31,8 @@ use crate::{
 /// still raise during parsing so call sites do not silently lose behavior.
 struct JsonDumpsConfig {
     indent: Option<String>,
-    item_separator: String,
-    key_separator: String,
+    item_separator: Cow<'static, str>,
+    key_separator: Cow<'static, str>,
     flags: u8,
     deferred_flags: bool,
 }
@@ -44,8 +46,8 @@ impl Default for JsonDumpsConfig {
     fn default() -> Self {
         Self {
             indent: None,
-            item_separator: ", ".to_owned(),
-            key_separator: ": ".to_owned(),
+            item_separator: Cow::Borrowed(", "),
+            key_separator: Cow::Borrowed(": "),
             flags: Self::ENSURE_ASCII | Self::ALLOW_NAN,
             deferred_flags: false,
         }
@@ -111,8 +113,8 @@ impl JsonDumpsConfig {
         if checks == EncoderChecks::All
             && let Some((item, key)) = parse_separators_value(&kwargs.separators, vm)?
         {
-            config.item_separator = item;
-            config.key_separator = key;
+            config.item_separator = Cow::Owned(item);
+            config.key_separator = Cow::Owned(key);
         }
 
         if dump {
@@ -124,8 +126,8 @@ impl JsonDumpsConfig {
         }
 
         if config.indent.is_some() && !separators_were_set {
-            ",".clone_into(&mut config.item_separator);
-            ": ".clone_into(&mut config.key_separator);
+            config.item_separator = Cow::Borrowed(",");
+            config.key_separator = Cow::Borrowed(": ");
         }
 
         Ok(config)
@@ -214,6 +216,31 @@ pub(super) fn call_dumps(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     };
     defer_drop!(kwargs, vm);
     let config = JsonDumpsConfig::from_kwargs(kwargs, obj, false, vm)?;
+    // Fast-path trivial top-level values when no `default` callback can run.
+    if matches!(kwargs.default_fn, Value::None) {
+        match obj {
+            Value::None => return Ok(Value::from_str("null", vm.heap)),
+            Value::Bool(true) => return Ok(Value::from_str("true", vm.heap)),
+            Value::Bool(false) => return Ok(Value::from_str("false", vm.heap)),
+            Value::Int(i) => {
+                let mut buf = itoa::Buffer::new();
+                return Ok(Value::from_str(buf.format(*i), vm.heap));
+            }
+            Value::Ref(heap_id) => {
+                let empty_literal = match vm.heap.get(*heap_id) {
+                    HeapData::Dict(d) if d.is_empty() => Some("{}"),
+                    HeapData::List(l) if l.items().len() == 0 => Some("[]"),
+                    HeapData::Tuple(t) if t.as_slice().is_empty() => Some("[]"),
+                    HeapData::NamedTuple(t) if t.items().is_empty() => Some("[]"),
+                    _ => None,
+                };
+                if let Some(literal) = empty_literal {
+                    return Ok(Value::from_str(literal, vm.heap));
+                }
+            }
+            _ => {}
+        }
+    }
     let output = encode(obj, &config, kwargs, vm)?;
     Ok(Value::from_str(output, vm.heap))
 }
@@ -269,14 +296,635 @@ pub(super) fn call_dump(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResul
     target.write(output, vm)
 }
 
+/// Returns a small initial output capacity for a non-empty container, avoiding
+/// early `0 -> 8 -> 16 -> 32 -> 64` reallocations without over-allocating for
+/// tiny inputs.
+fn initial_container_capacity(obj: &Value, vm: &VM<'_>) -> usize {
+    match obj {
+        Value::Ref(heap_id) => match vm.heap.get(*heap_id) {
+            HeapData::Dict(d) => {
+                let len = d.len();
+                if len == 0 {
+                    0
+                } else if len >= 4 {
+                    128
+                } else {
+                    64
+                }
+            }
+            HeapData::List(l) => {
+                let len = l.items().len();
+                if len == 0 {
+                    0
+                } else if len >= 32 {
+                    256
+                } else {
+                    64
+                }
+            }
+            HeapData::Tuple(t) => {
+                let len = t.as_slice().len();
+                if len == 0 {
+                    0
+                } else if len >= 4 {
+                    128
+                } else {
+                    64
+                }
+            }
+            HeapData::NamedTuple(t) => {
+                if t.items().is_empty() {
+                    0
+                } else {
+                    64
+                }
+            }
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Zero-copy JSON encoder used when no guest Python code can execute during
+/// serialization (`!deferred_flags && !sort_keys && default_fn.is_none()`).
+///
+/// Because the heap cannot mutate while encoding, containers are walked in place
+/// using index/`TableScan` cursors without allocating entry vectors or bumping
+/// element refcounts, while preserving exact `VM::recursion_depth` accounting.
+struct BorrowedEncoder<'a, 'h> {
+    out: StringBuilder<'h>,
+    config: &'a JsonDumpsConfig,
+    active_containers: SmallVec<[HeapId; 16]>,
+}
+
+impl<'h> BorrowedEncoder<'_, 'h> {
+    fn serialize_value(&mut self, value: &Value, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        match value {
+            Value::None => Ok(self.out.push_str("null")?),
+            Value::Bool(true) => Ok(self.out.push_str("true")?),
+            Value::Bool(false) => Ok(self.out.push_str("false")?),
+            Value::Int(i) => {
+                let mut buf = itoa::Buffer::new();
+                Ok(self.out.push_str(buf.format(*i))?)
+            }
+            Value::Float(v) => self.serialize_float(*v),
+            Value::InternString(id) => self.write_json_string_with_suffix(vm.interns.get_str(*id), ""),
+            Value::InlineString(s) => self.write_json_string_with_suffix(s.as_str(), ""),
+            Value::Ref(heap_id) => self.serialize_heap_id(*heap_id, depth, vm),
+            Value::InternLongInt(id) => PyInt::Interned(*id).write_decimal(&mut self.out, vm),
+            _ => Err(not_serializable(value, vm)),
+        }
+    }
+
+    fn serialize_float(&mut self, value: f64) -> RunResult<()> {
+        let (token, name) = if value.is_nan() {
+            ("NaN", "nan")
+        } else if value == f64::INFINITY {
+            ("Infinity", "inf")
+        } else if value == f64::NEG_INFINITY {
+            ("-Infinity", "-inf")
+        } else {
+            return self.out.push_fmt(format_args!("{}", FormatFloat(value)));
+        };
+        if self.config.allow_nan() {
+            Ok(self.out.push_str(token)?)
+        } else {
+            Err(ExcType::json_nan_error(name))
+        }
+    }
+
+    #[inline]
+    fn enter_container(&mut self, heap_id: HeapId) -> RunResult<()> {
+        if self.active_containers.contains(&heap_id) {
+            return Err(ExcType::json_circular_reference_error());
+        }
+        self.active_containers.push(heap_id);
+        Ok(())
+    }
+
+    #[inline]
+    fn leave_container(&mut self) {
+        self.active_containers
+            .pop()
+            .expect("entered container missing from JSON serialization stack");
+    }
+
+    fn serialize_heap_id(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        match vm.heap.get(id) {
+            HeapData::Str(s) => self.write_json_string_with_suffix(s.as_str(), ""),
+            HeapData::LongInt(li) => write_long_int(li, &mut self.out),
+            HeapData::List(_) => self.serialize_list_id(id, depth, vm),
+            HeapData::Tuple(_) => self.serialize_tuple_id(id, depth, vm),
+            HeapData::NamedTuple(_) => self.serialize_named_tuple_id(id, depth, vm),
+            HeapData::Dict(_) => self.serialize_dict_id(id, depth, vm),
+            _ => {
+                // Borrowed view of `id`: `ManuallyDrop` suppresses `Value::drop`'s
+                // ownership check because this handle does not own a refcount.
+                let val = ManuallyDrop::new(Value::Ref(id));
+                Err(not_serializable(&val, vm))
+            }
+        }
+    }
+
+    fn serialize_list_id(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        self.enter_container(id)?;
+        let result = self.serialize_list_body(id, depth, vm);
+        self.leave_container();
+        result
+    }
+
+    fn serialize_list_body(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let len = match vm.heap.get(id) {
+            HeapData::List(list) => list.items().len(),
+            _ => unreachable!(),
+        };
+        if len == 0 {
+            return Ok(self.out.push_str("[]")?);
+        }
+        vm.incr_recursion()?;
+        let result = self.serialize_list_items(id, len, depth, vm);
+        vm.decr_recursion();
+        result
+    }
+
+    fn serialize_list_items(&mut self, id: HeapId, len: usize, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let indent = self.config.indent.as_deref();
+        let item_sep = self.config.item_separator.as_ref();
+        let next_depth = depth + 1;
+        self.out.push('[')?;
+        let mut index = 0;
+        if let Some(indent) = indent {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::List(list) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = list.items();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        self.write_indent(indent, next_depth)?;
+                        let res = items.map_item(index, |item| self.serialize_primitive_or_container(item, vm))?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+            self.write_indent(indent, depth)?;
+        } else {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::List(list) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = list.items();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        let res = items.map_item(index, |item| self.serialize_primitive_or_container(item, vm))?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+        }
+        Ok(self.out.push(']')?)
+    }
+
+    fn serialize_tuple_id(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        self.enter_container(id)?;
+        let result = self.serialize_tuple_body(id, depth, vm);
+        self.leave_container();
+        result
+    }
+
+    fn serialize_tuple_body(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let len = match vm.heap.get(id) {
+            HeapData::Tuple(tuple) => tuple.as_slice().len(),
+            _ => unreachable!(),
+        };
+        if len == 0 {
+            return Ok(self.out.push_str("[]")?);
+        }
+        vm.incr_recursion()?;
+        let result = self.serialize_tuple_items(id, len, depth, vm);
+        vm.decr_recursion();
+        result
+    }
+
+    fn serialize_tuple_items(&mut self, id: HeapId, len: usize, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let indent = self.config.indent.as_deref();
+        let item_sep = self.config.item_separator.as_ref();
+        let next_depth = depth + 1;
+        self.out.push('[')?;
+        let mut index = 0;
+        if let Some(indent) = indent {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::Tuple(tuple) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = tuple.as_slice();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        self.write_indent(indent, next_depth)?;
+                        let res = self.serialize_primitive_or_container(&items[index], vm)?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+            self.write_indent(indent, depth)?;
+        } else {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::Tuple(tuple) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = tuple.as_slice();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        let res = self.serialize_primitive_or_container(&items[index], vm)?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+        }
+        Ok(self.out.push(']')?)
+    }
+
+    fn serialize_named_tuple_id(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        self.enter_container(id)?;
+        let result = self.serialize_named_tuple_body(id, depth, vm);
+        self.leave_container();
+        result
+    }
+
+    fn serialize_named_tuple_body(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let len = match vm.heap.get(id) {
+            HeapData::NamedTuple(tuple) => tuple.items().len(),
+            _ => unreachable!(),
+        };
+        if len == 0 {
+            return Ok(self.out.push_str("[]")?);
+        }
+        vm.incr_recursion()?;
+        let result = self.serialize_named_tuple_items(id, len, depth, vm);
+        vm.decr_recursion();
+        result
+    }
+
+    fn serialize_named_tuple_items(&mut self, id: HeapId, len: usize, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let indent = self.config.indent.as_deref();
+        let item_sep = self.config.item_separator.as_ref();
+        let next_depth = depth + 1;
+        self.out.push('[')?;
+        let mut index = 0;
+        if let Some(indent) = indent {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::NamedTuple(tuple) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = tuple.items();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        self.write_indent(indent, next_depth)?;
+                        let res = self.serialize_primitive_or_container(&items[index], vm)?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+            self.write_indent(indent, depth)?;
+        } else {
+            while index < len {
+                let child_id = {
+                    vm.heap.tracker().check_time_every(index)?;
+                    let HeapData::NamedTuple(tuple) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let items = tuple.items();
+                    let mut pending = None;
+                    while index < len {
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        let res = self.serialize_primitive_or_container(&items[index], vm)?;
+                        index += 1;
+                        if let Some(cid) = res {
+                            pending = Some(cid);
+                            break;
+                        }
+                    }
+                    pending
+                };
+                if let Some(child_id) = child_id {
+                    self.serialize_heap_id(child_id, next_depth, vm)?;
+                }
+            }
+        }
+        Ok(self.out.push(']')?)
+    }
+
+    fn serialize_dict_id(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        self.enter_container(id)?;
+        let result = self.serialize_dict_body(id, depth, vm);
+        self.leave_container();
+        result
+    }
+
+    fn serialize_dict_body(&mut self, id: HeapId, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let skipkeys = self.config.skipkeys();
+        let is_empty = match vm.heap.get(id) {
+            HeapData::Dict(dict) => dict.is_empty(),
+            _ => unreachable!(),
+        };
+        if is_empty {
+            return Ok(self.out.push_str("{}")?);
+        }
+        vm.incr_recursion()?;
+        let result = self.serialize_dict_scan(id, skipkeys, depth, vm);
+        vm.decr_recursion();
+        result
+    }
+
+    fn serialize_dict_scan(&mut self, id: HeapId, skipkeys: bool, depth: usize, vm: &mut VM<'h>) -> RunResult<()> {
+        let indent = self.config.indent.as_deref();
+        let item_sep = self.config.item_separator.as_ref();
+        let key_sep = self.config.key_separator.as_ref();
+        let next_depth = depth + 1;
+        let mut scan = TableScan::default();
+        let mut index = 0usize;
+        self.out.push('{')?;
+        if let Some(indent) = indent {
+            loop {
+                let step: Option<RunResult<Option<HeapId>>> = {
+                    let HeapData::Dict(dict) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let mut pending = None;
+                    while let Some((key, value)) = dict.scan_next(&mut scan) {
+                        vm.heap.tracker().check_time_every(index)?;
+                        if skipkeys && !is_json_key_allowed(key, vm) {
+                            continue;
+                        }
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        self.write_indent(indent, next_depth)?;
+                        self.write_json_key_with_suffix(key, key_sep, vm)?;
+                        index += 1;
+                        if let Some(child_id) = self.serialize_primitive_or_container(value, vm)? {
+                            pending = Some(child_id);
+                            break;
+                        }
+                    }
+                    if pending.is_some() { Some(Ok(pending)) } else { None }
+                };
+                let Some(Ok(Some(child_id))) = step else {
+                    if let Some(Err(err)) = step {
+                        return Err(err);
+                    }
+                    break;
+                };
+                self.serialize_heap_id(child_id, next_depth, vm)?;
+            }
+            if index != 0 {
+                self.write_indent(indent, depth)?;
+            }
+        } else {
+            loop {
+                let step: Option<RunResult<Option<HeapId>>> = {
+                    let HeapData::Dict(dict) = vm.heap.get(id) else {
+                        unreachable!()
+                    };
+                    let mut pending = None;
+                    while let Some((key, value)) = dict.scan_next(&mut scan) {
+                        vm.heap.tracker().check_time_every(index)?;
+                        if skipkeys && !is_json_key_allowed(key, vm) {
+                            continue;
+                        }
+                        if index != 0 {
+                            self.out.push_str(item_sep)?;
+                        }
+                        self.write_json_key_with_suffix(key, key_sep, vm)?;
+                        index += 1;
+                        if let Some(child_id) = self.serialize_primitive_or_container(value, vm)? {
+                            pending = Some(child_id);
+                            break;
+                        }
+                    }
+                    if pending.is_some() { Some(Ok(pending)) } else { None }
+                };
+                let Some(Ok(Some(child_id))) = step else {
+                    if let Some(Err(err)) = step {
+                        return Err(err);
+                    }
+                    break;
+                };
+                self.serialize_heap_id(child_id, next_depth, vm)?;
+            }
+        }
+        Ok(self.out.push('}')?)
+    }
+
+    /// Serializes any JSON-native primitive directly while `vm` is borrowed,
+    /// returning `Some(child_id)` when `value` is a heap container or
+    /// unserializable object that must be handled after the borrow ends.
+    #[inline]
+    fn serialize_primitive_or_container(&mut self, value: &Value, vm: &VM<'h>) -> RunResult<Option<HeapId>> {
+        match value {
+            Value::None => {
+                self.out.push_str("null")?;
+                Ok(None)
+            }
+            Value::Bool(true) => {
+                self.out.push_str("true")?;
+                Ok(None)
+            }
+            Value::Bool(false) => {
+                self.out.push_str("false")?;
+                Ok(None)
+            }
+            Value::Int(i) => {
+                let mut buf = itoa::Buffer::new();
+                self.out.push_str(buf.format(*i))?;
+                Ok(None)
+            }
+            Value::Float(v) => {
+                self.serialize_float(*v)?;
+                Ok(None)
+            }
+            Value::InternString(id) => {
+                self.write_json_string_with_suffix(vm.interns.get_str(*id), "")?;
+                Ok(None)
+            }
+            Value::InlineString(s) => {
+                self.write_json_string_with_suffix(s.as_str(), "")?;
+                Ok(None)
+            }
+            Value::InternLongInt(id) => {
+                PyInt::Interned(*id).write_decimal(&mut self.out, vm)?;
+                Ok(None)
+            }
+            Value::Ref(heap_id) => match vm.heap.get(*heap_id) {
+                HeapData::Str(s) => {
+                    self.write_json_string_with_suffix(s.as_str(), "")?;
+                    Ok(None)
+                }
+                HeapData::LongInt(li) => {
+                    write_long_int(li, &mut self.out)?;
+                    Ok(None)
+                }
+                _ => Ok(Some(*heap_id)),
+            },
+            _ => Err(not_serializable(value, vm)),
+        }
+    }
+
+    fn write_indent(&mut self, indent: &str, depth: usize) -> RunResult<()> {
+        self.out.push('\n')?;
+        for _ in 0..depth {
+            self.out.push_str(indent)?;
+        }
+        Ok(())
+    }
+
+    fn write_json_key_with_suffix(&mut self, key: &Value, suffix: &str, vm: &VM<'h>) -> RunResult<()> {
+        match key {
+            Value::InternString(id) => {
+                return self.write_json_string_with_suffix(vm.interns.get_str(*id), suffix);
+            }
+            Value::InlineString(s) => {
+                return self.write_json_string_with_suffix(s.as_str(), suffix);
+            }
+            Value::Ref(heap_id) => {
+                if let HeapData::Str(s) = vm.heap.get(*heap_id) {
+                    return self.write_json_string_with_suffix(s.as_str(), suffix);
+                }
+            }
+            _ => {}
+        }
+
+        match key.py_value(vm) {
+            PyValue::Str(value) => self.write_json_string_with_suffix(value.as_str(vm), suffix),
+            PyValue::None => Ok(self.out.push_str_parts(["\"null\"", suffix])?),
+            PyValue::Bool(true) => Ok(self.out.push_str_parts(["\"true\"", suffix])?),
+            PyValue::Bool(false) => Ok(self.out.push_str_parts(["\"false\"", suffix])?),
+            PyValue::Int(integer) => {
+                self.out.push('"')?;
+                integer.write_decimal(&mut self.out, vm)?;
+                Ok(self.out.push_str_parts(["\"", suffix])?)
+            }
+            PyValue::Float(value) => {
+                self.out.push('"')?;
+                self.serialize_float(value)?;
+                Ok(self.out.push_str_parts(["\"", suffix])?)
+            }
+            _ => Err(ExcType::json_invalid_key_error(&key.py_type_name(vm))),
+        }
+    }
+
+    #[inline]
+    fn write_json_string_with_suffix(&mut self, value: &str, suffix: &str) -> RunResult<()> {
+        if self.config.ensure_ascii() {
+            write_json_string_with_suffix::<true>(value, &mut self.out, suffix)
+        } else {
+            write_json_string_with_suffix::<false>(value, &mut self.out, suffix)
+        }
+    }
+}
+
+/// Writes a heap [`LongInt`](crate::types::LongInt) in decimal after checking `int_max_str_digits`.
+#[inline]
+fn write_long_int(li: &LongInt, out: &mut StringBuilder<'_>) -> RunResult<()> {
+    li.check_str_digits_limit()?;
+    Ok(write!(out, "{}", li.inner())?)
+}
+
 /// Serializes `obj` to JSON text under `config`, calling `default` (when not
 /// `None`) for values no JSON type covers.
 fn encode(obj: &Value, config: &JsonDumpsConfig, kwargs: &EncoderKwargs, vm: &mut VM<'_>) -> RunResult<String> {
+    let can_borrow = !config.deferred_flags && !config.sort_keys() && matches!(kwargs.default_fn, Value::None);
+    let initial_cap = initial_container_capacity(obj, vm);
+    let out = if initial_cap > 0 {
+        StringBuilder::with_capacity(initial_cap, vm.heap.tracker())?
+    } else {
+        StringBuilder::new(vm.heap.tracker())
+    };
+
+    if can_borrow {
+        let mut encoder = BorrowedEncoder {
+            out,
+            config,
+            active_containers: SmallVec::new(),
+        };
+        let result = encoder.serialize_value(obj, 0, vm);
+        let output = encoder.out.finish_raw()?;
+        result?;
+        return Ok(output);
+    }
+
     let mut encoder = Encoder {
-        out: StringBuilder::new(vm.heap.tracker()),
+        out,
         config,
         kwargs,
-        active_containers: Vec::new(),
+        active_containers: SmallVec::new(),
         vm,
     };
     let result = encoder.serialize_value(obj, 0);
@@ -466,7 +1114,7 @@ struct Encoder<'a, 'h> {
     out: StringBuilder<'h>,
     config: &'a JsonDumpsConfig,
     kwargs: &'a EncoderKwargs,
-    active_containers: Vec<HeapId>,
+    active_containers: SmallVec<[HeapId; 16]>,
     vm: &'a mut VM<'h>,
 }
 
@@ -511,7 +1159,11 @@ impl<'h> Encoder<'_, 'h> {
             PyValue::Int(integer) => integer.write_decimal(&mut self.out, self.vm),
             PyValue::Float(value) => self.serialize_float(value),
             PyValue::Str(string) => {
-                write_json_string(string.as_str(self.vm), &mut self.out, self.config.ensure_ascii())
+                if self.config.ensure_ascii() {
+                    write_json_string_with_suffix::<true>(string.as_str(self.vm), &mut self.out, "")
+                } else {
+                    write_json_string_with_suffix::<false>(string.as_str(self.vm), &mut self.out, "")
+                }
             }
             PyValue::List(list) => self.with_entered_container(list.id(), |enc| {
                 let iter = list.iter(enc.vm)?;
@@ -691,7 +1343,6 @@ impl<'h> Encoder<'_, 'h> {
             }
             self.write_item_prefix(depth + 1, index)?;
             self.write_json_key(key)?;
-            self.out.push_str(&self.config.key_separator)?;
             self.serialize_value(value, depth + 1)?;
             index += 1;
         }
@@ -703,9 +1354,33 @@ impl<'h> Encoder<'_, 'h> {
 
     /// Serializes a dict key by applying CPython's JSON key coercions.
     fn write_json_key(&mut self, key: &Value) -> RunResult<()> {
+        let key_sep = self.config.key_separator.as_ref();
+        let ensure_ascii = self.config.ensure_ascii();
+        let write_str = |s: &str, out: &mut StringBuilder<'_>| {
+            if ensure_ascii {
+                write_json_string_with_suffix::<true>(s, out, key_sep)
+            } else {
+                write_json_string_with_suffix::<false>(s, out, key_sep)
+            }
+        };
+        match key {
+            Value::InternString(id) => {
+                return write_str(self.vm.interns.get_str(*id), &mut self.out);
+            }
+            Value::InlineString(s) => {
+                return write_str(s.as_str(), &mut self.out);
+            }
+            Value::Ref(heap_id) => {
+                if let HeapData::Str(s) = self.vm.heap.get(*heap_id) {
+                    return write_str(s.as_str(), &mut self.out);
+                }
+            }
+            _ => {}
+        }
+
         let value = key.py_value(self.vm);
         if let PyValue::Str(value) = value {
-            return write_json_string(value.as_str(self.vm), &mut self.out, self.config.ensure_ascii());
+            return write_str(value.as_str(self.vm), &mut self.out);
         }
 
         self.out.push('"')?;
@@ -717,7 +1392,7 @@ impl<'h> Encoder<'_, 'h> {
             PyValue::Float(value) => self.serialize_float(value)?,
             _ => return Err(ExcType::json_invalid_key_error(&key.py_type_name(self.vm))),
         }
-        Ok(self.out.push('"')?)
+        Ok(self.out.push_str_parts(["\"", key_sep])?)
     }
 
     /// The Python encoder looks at `allow_nan` only for non-finite floats.
@@ -778,12 +1453,60 @@ fn not_serializable(value: &Value, vm: &VM<'_>) -> RunError {
     ExcType::json_not_serializable_error(bare)
 }
 
+/// Maximum string key length eligible for Rust's direct `sort_by` fast path,
+/// matching `sorting::MAX_FAST_STR_LEN` so long keys still go through
+/// time-polled `sort_indices`.
+const MAX_FAST_SORT_KEY_LEN: usize = 256;
+
+/// Returns the byte length of `value` when it is a short string key (`<= 256` bytes).
+#[inline]
+fn short_str_len(value: &Value, vm: &VM<'_>) -> Option<usize> {
+    match value {
+        Value::InternString(id) => {
+            let s = vm.interns.get_str(*id);
+            (s.len() <= MAX_FAST_SORT_KEY_LEN).then_some(s.len())
+        }
+        Value::InlineString(s) => Some(s.as_str().len()),
+        Value::Ref(heap_id) => match vm.heap.get(*heap_id) {
+            HeapData::Str(s) => {
+                let s = s.as_str();
+                (s.len() <= MAX_FAST_SORT_KEY_LEN).then_some(s.len())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `&str` for a value previously accepted by [`short_str_len`].
+#[inline]
+fn short_str<'a>(value: &'a Value, vm: &'a VM<'_>) -> Option<&'a str> {
+    match value {
+        Value::InternString(id) => Some(vm.interns.get_str(*id)),
+        Value::InlineString(s) => Some(s.as_str()),
+        Value::Ref(heap_id) => match vm.heap.get(*heap_id) {
+            HeapData::Str(s) => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Sorts dict entries in-place using Python comparison semantics on the keys.
 ///
 /// The implementation mirrors the error style used by `sorted()` and
 /// `list.sort()`: when two keys are not orderable, it raises
 /// `TypeError: '<' not supported between instances of ...`.
 fn sort_dict_entries(entries: &mut Vec<(Value, Value)>, vm: &mut VM<'_>) -> RunResult<()> {
+    if entries.iter().all(|(key, _)| short_str_len(key, vm).is_some()) {
+        let vm: &VM<'_> = vm;
+        entries.sort_by(|(a, _), (b, _)| {
+            short_str(a, vm)
+                .expect("checked short string key")
+                .cmp(short_str(b, vm).expect("checked short string key"))
+        });
+        return Ok(());
+    }
     let mut indices: Vec<usize> = (0..entries.len()).collect();
     let compare_values: Vec<Value> = entries.iter().map(|(key, _)| key.clone_with_heap(vm)).collect();
     defer_drop!(compare_values, vm);
@@ -813,67 +1536,141 @@ fn skip_disallowed_dict_keys(entries: &mut Vec<(Value, Value)>, vm: &mut VM<'_>)
 ///
 /// CPython accepts strings, integers, floats, booleans, and `None`, then
 /// coerces the non-string cases to JSON strings during output.
+#[inline]
 fn is_json_key_allowed(value: &Value, vm: &VM<'_>) -> bool {
-    matches!(
-        value.py_value(vm),
-        PyValue::None | PyValue::Bool(_) | PyValue::Int(_) | PyValue::Float(_) | PyValue::Str(_)
-    )
+    match value {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::InternString(_)
+        | Value::InlineString(_) => true,
+        Value::Ref(heap_id) => matches!(vm.heap.get(*heap_id), HeapData::Str(_) | HeapData::LongInt(_)),
+        Value::InternLongInt(_) => true,
+        _ => false,
+    }
 }
 
-/// Writes a Rust string as a JSON string token.
+#[rustfmt::skip]
+static HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Returns a non-zero high bit in any byte lane whose input byte was zero.
+#[inline]
+const fn has_zero_byte(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    word.wrapping_sub(LO) & !word
+}
+
+/// Returns `true` if any byte in `word` requires JSON escaping under `ENSURE_ASCII`.
+#[inline]
+const fn swar_needs_escape<const ENSURE_ASCII: bool>(word: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL_SUB: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    let ctrl = word.wrapping_sub(CTRL_SUB) & !word;
+    let q = has_zero_byte(word ^ QUOTE);
+    let b = has_zero_byte(word ^ BACKSLASH);
+    if ENSURE_ASCII {
+        const DEL: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        let d = has_zero_byte(word ^ DEL);
+        (ctrl | word | q | b | d) & HI != 0
+    } else {
+        (ctrl | q | b) & HI != 0
+    }
+}
+
+/// Formats `code` as a 4-digit lowercase hex `\uXXXX` sequence into `dst[offset..offset + 6]`.
+#[inline]
+fn write_hex_u16(dst: &mut [u8], offset: usize, code: u32) {
+    dst[offset] = b'\\';
+    dst[offset + 1] = b'u';
+    dst[offset + 2] = HEX_DIGITS[((code >> 12) & 0xf) as usize];
+    dst[offset + 3] = HEX_DIGITS[((code >> 8) & 0xf) as usize];
+    dst[offset + 4] = HEX_DIGITS[((code >> 4) & 0xf) as usize];
+    dst[offset + 5] = HEX_DIGITS[(code & 0xf) as usize];
+}
+
+/// Writes a Rust string as a JSON string token, appending `suffix` (e.g. `": "`)
+/// in the same capacity check when the string ends without an escape.
 ///
-/// Uses a byte-oriented batch strategy inspired by serde_json: a 256-entry
-/// lookup table classifies each byte in O(1), and contiguous runs of safe bytes
-/// are flushed with a single `push_str` rather than character-by-character.
-///
-/// When `ensure_ascii` is enabled, non-ASCII code points (bytes >= 0x80) are
-/// emitted as `\uXXXX` escapes using surrogate pairs for supplementary-plane
-/// characters.
-fn write_json_string(value: &str, out: &mut StringBuilder<'_>, ensure_ascii: bool) -> RunResult<()> {
-    let escapes = &ESCAPE_TABLES[usize::from(ensure_ascii)];
+/// Scans safe ASCII runs 8 bytes at a time via SWAR before falling back to the
+/// 256-entry lookup table, and formats `\uXXXX` escapes into a stack buffer
+/// instead of routing through `core::fmt`.
+#[inline]
+fn write_json_string_with_suffix<const ENSURE_ASCII: bool>(
+    value: &str,
+    out: &mut StringBuilder<'_>,
+    suffix: &str,
+) -> RunResult<()> {
+    let escapes = &ESCAPE_TABLES[usize::from(ENSURE_ASCII)];
     let bytes = value.as_bytes();
+    let len = bytes.len();
     let mut start = 0;
     let mut i = 0;
 
-    while i < bytes.len() {
-        let byte = bytes[i];
-        let escape = escapes[byte as usize];
-        if escape == 0 {
-            i += 1;
-            continue;
-        }
-
-        if start == 0 {
-            out.push_str_parts(["\"", &value[..i]])?;
-        } else {
-            out.push_str(&value[start..i])?;
-        }
-
-        if escape == b'U' {
-            let ch = value[i..].chars().next().expect("valid UTF-8");
-            write_json_escape_for_non_ascii(ch, out)?;
-            i += ch.len_utf8();
-        } else {
-            match escape {
-                b'b' => out.push_str("\\b")?,
-                b't' => out.push_str("\\t")?,
-                b'n' => out.push_str("\\n")?,
-                b'f' => out.push_str("\\f")?,
-                b'r' => out.push_str("\\r")?,
-                b'"' => out.push_str("\\\"")?,
-                b'\\' => out.push_str("\\\\")?,
-                b'u' => write!(out, "\\u{:04x}", u32::from(byte))?,
-                _ => unreachable!(),
+    while i < len {
+        // Fast-scan 8 bytes at a time while aligned chunks remain.
+        while i + 8 <= len {
+            let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("slice is 8 bytes"));
+            if swar_needs_escape::<ENSURE_ASCII>(word) {
+                break;
             }
-            i += 1;
+            i += 8;
         }
-        start = i;
+
+        while i < len {
+            let byte = bytes[i];
+            let escape = escapes[byte as usize];
+            if escape == 0 {
+                i += 1;
+                continue;
+            }
+
+            if start == 0 {
+                out.push_str_parts(["\"", &value[..i]])?;
+            } else if start < i {
+                out.push_str(&value[start..i])?;
+            }
+
+            if escape == b'U' {
+                let ch = value[i..].chars().next().expect("valid UTF-8");
+                write_json_escape_for_non_ascii(ch, out)?;
+                i += ch.len_utf8();
+            } else {
+                match escape {
+                    b'b' => out.push_str("\\b")?,
+                    b't' => out.push_str("\\t")?,
+                    b'n' => out.push_str("\\n")?,
+                    b'f' => out.push_str("\\f")?,
+                    b'r' => out.push_str("\\r")?,
+                    b'"' => out.push_str("\\\"")?,
+                    b'\\' => out.push_str("\\\\")?,
+                    b'u' => {
+                        let mut buf = [0u8; 6];
+                        write_hex_u16(&mut buf, 0, u32::from(byte));
+                        let s = str::from_utf8(&buf).expect("hex escape is valid ASCII");
+                        out.push_str(s)?;
+                    }
+                    _ => unreachable!(),
+                }
+                i += 1;
+            }
+            start = i;
+            break;
+        }
     }
 
     if start == 0 {
-        Ok(out.push_str_parts(["\"", value, "\""])?)
-    } else {
+        if suffix.is_empty() {
+            Ok(out.push_str_parts(["\"", value, "\""])?)
+        } else {
+            Ok(out.push_str_parts(["\"", value, "\"", suffix])?)
+        }
+    } else if suffix.is_empty() {
         Ok(out.push_str_parts([&value[start..], "\""])?)
+    } else {
+        Ok(out.push_str_parts([&value[start..], "\"", suffix])?)
     }
 }
 
@@ -922,14 +1719,272 @@ static ESCAPE_TABLES: [[u8; 256]; 2] = {
 ///
 /// Code points above `U+FFFF` are encoded as UTF-16 surrogate pairs to match
 /// CPython's `ensure_ascii=True` behavior.
-fn write_json_escape_for_non_ascii(ch: char, out: &mut StringBuilder<'_>) -> fmt::Result {
+fn write_json_escape_for_non_ascii(ch: char, out: &mut StringBuilder<'_>) -> RunResult<()> {
     let code = ch as u32;
     if code <= 0xFFFF {
-        write!(out, "\\u{code:04x}")
+        let mut buf = [0u8; 6];
+        write_hex_u16(&mut buf, 0, code);
+        let s = str::from_utf8(&buf).expect("hex escape is valid ASCII");
+        Ok(out.push_str(s)?)
     } else {
         let code = code - 0x1_0000;
         let high = 0xD800 + (code >> 10);
         let low = 0xDC00 + (code & 0x3FF);
-        write!(out, "\\u{high:04x}\\u{low:04x}")
+        let mut buf = [0u8; 12];
+        write_hex_u16(&mut buf, 0, high);
+        write_hex_u16(&mut buf, 6, low);
+        let s = str::from_utf8(&buf).expect("surrogate escape is valid ASCII");
+        Ok(out.push_str(s)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monty_types::{CompileOptions, MontyObject, PrintWriter, ResourceLimits, ResourceTracker};
+
+    use super::*;
+
+    /// Reference scalar predicate mirroring `ESCAPE_TABLES` for every single byte.
+    fn byte_needs_escape_ref(byte: u8, ensure_ascii: bool) -> bool {
+        ESCAPE_TABLES[usize::from(ensure_ascii)][byte as usize] != 0
+    }
+
+    #[test]
+    fn swar_matches_lookup_table_for_every_byte_and_lane() {
+        for ensure_ascii in [false, true] {
+            let escapes = &ESCAPE_TABLES[usize::from(ensure_ascii)];
+            for lane in 0..8usize {
+                for byte in 0u8..=u8::MAX {
+                    let mut chunk = [b'a'; 8];
+                    chunk[lane] = byte;
+                    let word = u64::from_le_bytes(chunk);
+                    let swar = if ensure_ascii {
+                        swar_needs_escape::<true>(word)
+                    } else {
+                        swar_needs_escape::<false>(word)
+                    };
+                    let expected = escapes[byte as usize] != 0;
+                    assert_eq!(
+                        swar, expected,
+                        "mismatch for ensure_ascii={ensure_ascii}, lane={lane}, byte=0x{byte:02x}"
+                    );
+                    assert_eq!(swar, byte_needs_escape_ref(byte, ensure_ascii));
+                }
+            }
+            // All-safe 8-byte word must return false.
+            let safe = u64::from_le_bytes(*b"abcdefgh");
+            assert!(!if ensure_ascii {
+                swar_needs_escape::<true>(safe)
+            } else {
+                swar_needs_escape::<false>(safe)
+            });
+            // Pair combinations of special and ordinary bytes across lanes.
+            let samples = [
+                0x00u8, 0x08, 0x09, 0x0a, 0x1f, 0x20, b'"', b'\\', 0x7e, 0x7f, 0x80, 0xff,
+            ];
+            for &a in &samples {
+                for &b in &samples {
+                    let mut chunk = [b'x'; 8];
+                    chunk[0] = a;
+                    chunk[7] = b;
+                    let word = u64::from_le_bytes(chunk);
+                    let swar = if ensure_ascii {
+                        swar_needs_escape::<true>(word)
+                    } else {
+                        swar_needs_escape::<false>(word)
+                    };
+                    let expected = escapes[a as usize] != 0 || escapes[b as usize] != 0;
+                    assert_eq!(swar, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_json_string_matches_table_across_lengths_and_unicode() {
+        let mut corpus = vec![
+            String::new(),
+            "a".to_owned(),
+            "abcdefgh".to_owned(),
+            "abcdefghi".to_owned(),
+            "0123456789abcdef0123456789abcdef".to_owned(),
+            "\x00\x08\x09\x0a\x0c\x0d\x1f\"\\\x7f".to_owned(),
+            "prefix\tmiddle\n\"quoted\"\\slash\x00suffix".to_owned(),
+            "café naïve résumé 日本語 €".to_owned(),
+            "emoji 😀 and clef 𝄞 after 16 ascii bytes!".to_owned(),
+        ];
+        for len in 0..=20 {
+            let mut s = "a".repeat(len);
+            s.insert(len / 2, '"');
+            corpus.push(s);
+            let mut s2 = "z".repeat(len);
+            s2.push('😀');
+            corpus.push(s2);
+        }
+
+        let tracker = ResourceTracker::new(ResourceLimits::default());
+        for ensure_ascii in [true, false] {
+            for suffix in ["", ": "] {
+                for input in &corpus {
+                    let mut fast = StringBuilder::new(&tracker);
+                    if ensure_ascii {
+                        write_json_string_with_suffix::<true>(input, &mut fast, suffix).unwrap();
+                    } else {
+                        write_json_string_with_suffix::<false>(input, &mut fast, suffix).unwrap();
+                    }
+                    let fast = fast.finish_raw().unwrap();
+
+                    // Reference scalar implementation built directly from `ESCAPE_TABLES`.
+                    let mut expected = String::from("\"");
+                    let escapes = &ESCAPE_TABLES[usize::from(ensure_ascii)];
+                    let mut i = 0;
+                    while i < input.len() {
+                        let b = input.as_bytes()[i];
+                        match escapes[b as usize] {
+                            0 => {
+                                let ch = input[i..].chars().next().unwrap();
+                                expected.push(ch);
+                                i += ch.len_utf8();
+                            }
+                            b'b' => {
+                                expected.push_str("\\b");
+                                i += 1;
+                            }
+                            b't' => {
+                                expected.push_str("\\t");
+                                i += 1;
+                            }
+                            b'n' => {
+                                expected.push_str("\\n");
+                                i += 1;
+                            }
+                            b'f' => {
+                                expected.push_str("\\f");
+                                i += 1;
+                            }
+                            b'r' => {
+                                expected.push_str("\\r");
+                                i += 1;
+                            }
+                            b'"' => {
+                                expected.push_str("\\\"");
+                                i += 1;
+                            }
+                            b'\\' => {
+                                expected.push_str("\\\\");
+                                i += 1;
+                            }
+                            b'u' => {
+                                write!(expected, "\\u{b:04x}").unwrap();
+                                i += 1;
+                            }
+                            b'U' => {
+                                let ch = input[i..].chars().next().unwrap();
+                                let mut code = ch as u32;
+                                if code <= 0xFFFF {
+                                    write!(expected, "\\u{code:04x}").unwrap();
+                                } else {
+                                    code -= 0x1_0000;
+                                    write!(
+                                        expected,
+                                        "\\u{:04x}\\u{:04x}",
+                                        0xD800 + (code >> 10),
+                                        0xDC00 + (code & 0x3FF)
+                                    )
+                                    .unwrap();
+                                }
+                                i += ch.len_utf8();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    expected.push('"');
+                    expected.push_str(suffix);
+                    assert_eq!(fast, expected, "input={input:?}, ensure_ascii={ensure_ascii}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_and_fallback_encoders_agree_on_nested_and_edge_inputs() {
+        let code = r#"
+from collections import namedtuple
+import json
+
+Pt = namedtuple('Pt', ['x', 'y'])
+big = 10**30
+nested = {
+    'nums': [0, -1, 42, 3.5, big, True, False, None],
+    'text': ['plain', 'quote"here', 'line1\nline2', 'café', '😀'],
+    'tuple': (1, 'two', (3, 4)),
+    'pt': Pt(7, 8),
+    'empty_dict': {},
+    'empty_list': [],
+    'empty_tuple': (),
+}
+fast = json.dumps(nested)
+sorted_out = json.dumps(nested, sort_keys=True)
+non_ascii = json.dumps(nested, ensure_ascii=False)
+sorted_non_ascii = json.dumps(nested, sort_keys=True, ensure_ascii=False)
+indented = json.dumps(nested, indent=2)
+sorted_indented = json.dumps(nested, indent=2, sort_keys=True)
+default_out = json.dumps(nested, default=lambda x: str(x))
+
+assert fast == default_out
+assert fast != sorted_out
+assert sorted_out.startswith('{"empty_dict":')
+assert sorted_non_ascii.startswith('{"empty_dict":')
+assert json.loads(fast) == nested
+assert json.loads(sorted_out) == nested
+assert json.loads(non_ascii) == nested
+assert json.loads(sorted_non_ascii) == nested
+assert json.loads(indented) == nested
+assert json.loads(sorted_indented) == nested
+assert json.dumps(json.loads(sorted_out), sort_keys=True) == sorted_out
+assert json.dumps(json.loads(sorted_non_ascii), sort_keys=True, ensure_ascii=False) == sorted_non_ascii
+"#;
+        let mut ex = crate::MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+        ex.run(
+            vec![],
+            ResourceTracker::new(ResourceLimits::default()),
+            PrintWriter::Stdout,
+        )
+        .unwrap();
+
+        // Exercise circular reference and tight memory budget rejection paths.
+        let mut circ = crate::MontyRun::new(
+            "import json\na = []\na.append(a)\njson.dumps(a)\n".to_owned(),
+            "circ.py",
+            vec![],
+            CompileOptions::default(),
+        )
+        .unwrap();
+        assert!(circ.run_no_limits(vec![]).is_err());
+
+        let mut circ_sorted = crate::MontyRun::new(
+            "import json\na = []\na.append(a)\njson.dumps(a, sort_keys=True)\n".to_owned(),
+            "circ_sorted.py",
+            vec![],
+            CompileOptions::default(),
+        )
+        .unwrap();
+        assert!(circ_sorted.run_no_limits(vec![]).is_err());
+
+        // Tight memory limit must fail cleanly when initial reservation exceeds budget.
+        let tight_limits = ResourceLimits::default().max_memory(64);
+        let mut tight = crate::MontyRun::new(
+            "import json\njson.dumps({'a': 1, 'b': 2, 'c': 3, 'd': 4})\n".to_owned(),
+            "tight.py",
+            vec![],
+            CompileOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            tight
+                .run(vec![], ResourceTracker::new(tight_limits), PrintWriter::Stdout)
+                .is_err()
+        );
+        let _ = MontyObject::none();
     }
 }
