@@ -885,9 +885,7 @@ mod tests {
     #[test]
     fn short_circuit_agrees_with_full_lexer_on_flat_and_nested_sources() {
         assert!(can_short_circuit_nesting_scan(&"x = 1\n".repeat(1_000)));
-        assert!(can_short_circuit_nesting_scan(
-            "x = 1.5e-3 + 2j + 0x1a + 0o755 + 0b1010\n"
-        ));
+        assert!(can_short_circuit_nesting_scan("x = 1.5e-3, 2j, 0x1a, 0o755, 0b1010\n"));
         assert_eq!(
             nesting_bound_exceeded(&"x = 1\n".repeat(1_000), Mode::Module, 200),
             None
