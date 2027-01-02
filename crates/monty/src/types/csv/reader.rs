@@ -66,29 +66,27 @@ impl Reader {
 /// One record as a `list` of fields, or `None` once the source is exhausted.
 pub(super) fn next<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>) -> RunResult<Option<Value>> {
     let fields = next_fields(obj, vm)?;
-    Ok(fields.map(|fields| List::allocate(fields, vm.heap)))
+    Ok(fields.map(|(fields, _)| List::allocate(fields, vm.heap)))
 }
 
-/// The fields of the next record, or `None` once the source is exhausted. `DictReader`
-/// takes the fields this way, so its rows never pass through a list.
-pub(super) fn next_fields<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>) -> RunResult<Option<Vec<Value>>> {
-    let (source, dialect, field_hint) = {
+/// The fields of the next record, or `None` once the source is exhausted.
+pub(super) fn next_fields<'h>(
+    obj: &HeapReadMut<'h, CsvObject>,
+    vm: &mut VM<'h>,
+) -> RunResult<Option<(Vec<Value>, u64)>> {
+    let (source, field_hint) = {
         let CsvObject::Reader(reader) = obj.get(vm.heap) else {
             unreachable!("dispatched on CsvObject::Reader")
         };
-        (
-            reader.source.clone_with_heap(vm.heap),
-            Arc::clone(&reader.dialect),
-            reader.field_hint,
-        )
+        (reader.source.clone_with_heap(vm.heap), reader.field_hint)
     };
     defer_drop!(source, vm);
     vm.heap.tracker().check_allocation(field_hint * VALUE_SIZE)?;
     let mut fields_guard = DropGuard::new(Vec::with_capacity(field_hint), vm);
     let (fields, vm) = fields_guard.as_parts_mut();
-    let mut parser = Parser::new(&dialect);
+    let mut parser = Parser::new();
 
-    // Native loops over source lines and their characters: poll the tracker so time
+    // Native loops over source lines and their bytes: poll the tracker so time
     // limits still bite on one enormous line.
     let mut polls = 0usize;
     loop {
@@ -102,10 +100,15 @@ pub(super) fn next_fields<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>)
         let Some(line) = line else {
             // End of input mid-record: strict mode rejects it, otherwise the partial field closes the record.
             if parser.field_len != 0 || parser.state == State::InQuotedField {
+                let heap: &HeapReader<'_> = vm.heap;
+                let CsvObject::Reader(reader) = obj.get(heap) else {
+                    unreachable!("dispatched on CsvObject::Reader")
+                };
+                let dialect = &reader.dialect;
                 if dialect.strict {
                     return Err(ExcType::csv_error("unexpected end of data"));
                 }
-                parser.save_field(fields, vm.heap)?;
+                parser.save_field(dialect, None, fields, heap)?;
                 break;
             }
             return Ok(None);
@@ -117,39 +120,93 @@ pub(super) fn next_fields<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>)
                 line.py_type_name(vm)
             )));
         }
-        if let CsvObject::Reader(reader) = obj.get_mut(vm.heap) {
+        {
+            let CsvObject::Reader(reader) = obj.get_mut(vm.heap) else {
+                unreachable!("dispatched on CsvObject::Reader")
+            };
             reader.line_num += 1;
         }
-        // The parser only allocates, so the line is read in place rather than copied.
+        // The parser only allocates, so the line and reader dialect are both borrowed in place
+        // under `&HeapReader` with zero refcount bumps or atomic operations.
         let heap: &HeapReader<'_> = vm.heap;
-        let mut rest = line
+        let CsvObject::Reader(reader) = obj.get(heap) else {
+            unreachable!("dispatched on CsvObject::Reader")
+        };
+        let dialect = &reader.dialect;
+        let line_str = line
             .as_str_heap(heap, vm.interns)
             .expect("reader line type checked above");
-        while !rest.is_empty() {
+        let bytes = line_str.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
             heap.tracker().check_time_every(polls)?;
             polls += 1;
-            // Inside a field, everything up to the next character the dialect treats
-            // specially goes in as one run; any other state moves one character.
-            let run = parser.run_len(rest);
-            if run > 0 {
-                parser.add_run(&rest[..run])?;
-                rest = &rest[run..];
+            // Inside a field with ASCII delimiters, scan forward with SIMD byte search
+            // and borrow the slice directly from `line_str` without copying into `Parser::field`.
+            if let Some(run_end) = parser.scan_run_ascii(dialect, bytes, pos)
+                && run_end > pos
+            {
+                parser.add_run_slice(line_str, pos, run_end)?;
+                pos = run_end;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let byte = bytes[pos];
+            if byte < 0x80 {
+                pos += 1;
+                // Fused closing-quote lookahead: handles the common `"field",`, `"field""..."`,
+                // and `"field"\n` transitions directly without re-entering `scan_run_ascii` + `process_char`.
+                if parser.state == State::InQuotedField
+                    && dialect.quoting != Quoting::None
+                    && dialect.quotechar == Some(byte as char)
+                {
+                    if let Some(&next_byte) = bytes.get(pos) {
+                        if dialect.delimiter.is_ascii() && next_byte == (dialect.delimiter as u8) {
+                            pos += 1;
+                            parser.save_field(dialect, Some(line_str), fields, heap)?;
+                            parser.state = State::StartField;
+                            continue;
+                        }
+                        if next_byte == byte && dialect.doublequote {
+                            pos += 1;
+                            parser.add_char(byte as char, line_str)?;
+                            parser.state = State::InQuotedField;
+                            continue;
+                        }
+                        if next_byte == b'\r' || next_byte == b'\n' {
+                            pos += 1;
+                            parser.save_field(dialect, Some(line_str), fields, heap)?;
+                            parser.state = State::EatCrNl;
+                            continue;
+                        }
+                    } else {
+                        parser.save_field(dialect, Some(line_str), fields, heap)?;
+                        parser.state = State::StartRecord;
+                        break;
+                    }
+                }
+                parser.process_char(dialect, Some(byte as char), Some(line_str), fields, heap)?;
             } else {
-                let c = rest.chars().next().expect("rest is not empty");
-                rest = &rest[c.len_utf8()..];
-                parser.process_char(Some(c), fields, heap)?;
+                let c = line_str[pos..].chars().next().expect("pos is on a UTF-8 boundary");
+                pos += c.len_utf8();
+                parser.process_char(dialect, Some(c), Some(line_str), fields, heap)?;
             }
         }
-        parser.process_char(None, fields, heap)?;
+        parser.end_line(dialect, line_str, fields, heap)?;
         if parser.state == State::StartRecord {
             break;
         }
     }
     let (fields, vm) = fields_guard.into_parts();
-    if let CsvObject::Reader(reader) = obj.get_mut(vm.heap) {
+    let line_num = {
+        let CsvObject::Reader(reader) = obj.get_mut(vm.heap) else {
+            unreachable!("dispatched on CsvObject::Reader")
+        };
         reader.field_hint = fields.len();
-    }
-    Ok(Some(fields))
+        reader.line_num
+    };
+    Ok(Some((fields, line_num)))
 }
 
 /// The parser states of CPython's `_csv.c`.
@@ -166,34 +223,163 @@ enum State {
     AfterEscapedCrNl,
 }
 
+/// Maximum byte window scanned per `memchr`/SWAR call before returning to the outer loop
+/// so `ResourceTracker::check_time_every` still fires on giant unbroken fields.
+const MAX_SCAN_CHUNK: usize = 64 * 1024;
+
+/// Returns a non-zero high bit in any byte lane of `word` equal to `target`.
+#[inline]
+const fn has_zero_byte(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    word.wrapping_sub(LO) & !word & HI
+}
+
+/// Finds the first byte in `slice` matching any of four ASCII target bytes.
+#[inline]
+fn find_byte4(slice: &[u8], first: u8, second: u8, third: u8, fourth: u8) -> Option<usize> {
+    if slice.len() < 16 {
+        return slice
+            .iter()
+            .position(|&x| x == first || x == second || x == third || x == fourth);
+    }
+    let mask0 = u64::from_le_bytes([first; 8]);
+    let mask1 = u64::from_le_bytes([second; 8]);
+    let mask2 = u64::from_le_bytes([third; 8]);
+    let mask3 = u64::from_le_bytes([fourth; 8]);
+    let mut pos = 0;
+    while pos + 8 <= slice.len() {
+        let word = u64::from_le_bytes(slice[pos..pos + 8].try_into().expect("slice is 8 bytes"));
+        let hits = has_zero_byte(word ^ mask0)
+            | has_zero_byte(word ^ mask1)
+            | has_zero_byte(word ^ mask2)
+            | has_zero_byte(word ^ mask3);
+        if hits != 0 {
+            let lane = (hits.trailing_zeros() / 8) as usize;
+            return Some(pos + lane);
+        }
+        pos += 8;
+    }
+    slice[pos..]
+        .iter()
+        .position(|&x| x == first || x == second || x == third || x == fourth)
+        .map(|off| pos + off)
+}
+
 /// Per-record parse state. Completed fields go to the caller's guarded `Vec`, so the
-/// parser itself holds no heap references.
-struct Parser<'d> {
-    dialect: &'d Dialect,
+/// parser itself holds no heap references or dialect borrows across lines.
+struct Parser {
     state: State,
-    /// The field being built; kept between fields so its capacity is reused.
+    /// Materialized buffer used only when a field spans lines, contains escapes,
+    /// or contains doubled quotes; ordinary single-line fields borrow directly
+    /// from the source line via `borrowed`.
     field: String,
-    /// Characters in `field`, checked against [`FIELD_SIZE_LIMIT`].
+    /// Byte range in the current source line when the current field has not been materialized.
+    borrowed: Option<(usize, usize)>,
+    /// Characters in the current field (or `1` as a non-empty sentinel when `field_len_exact`
+    /// is `false`), checked against [`FIELD_SIZE_LIMIT`].
     field_len: usize,
+    /// `false` when a single-run field `<= FIELD_SIZE_LIMIT` bytes skipped character counting
+    /// and stored `field_len = 1`; exact counting runs lazily only if a second chunk or char
+    /// is appended to the same field.
+    field_len_exact: bool,
     /// Whether the current field started without a quote: drives the `QUOTE_NONNUMERIC`,
     /// `QUOTE_STRINGS` and `QUOTE_NOTNULL` conversions.
     unquoted_field: bool,
 }
 
-impl<'d> Parser<'d> {
-    fn new(dialect: &'d Dialect) -> Self {
+impl Parser {
+    fn new() -> Self {
         Self {
-            dialect,
             state: State::StartRecord,
             field: String::new(),
+            borrowed: None,
             field_len: 0,
+            field_len_exact: true,
             unquoted_field: false,
         }
     }
 
+    /// Ensures `self.field_len` holds the exact character count of the current field before
+    /// appending more data or checking against [`FIELD_SIZE_LIMIT`].
+    #[inline]
+    fn ensure_exact_field_len(&mut self) {
+        if !self.field_len_exact {
+            self.field_len = self.field.chars().count();
+            self.field_len_exact = true;
+        }
+    }
+
+    /// Copies any currently borrowed slice from `line` into `self.field`.
+    #[inline]
+    fn materialize_borrowed(&mut self, line: &str) {
+        if let Some((start, end)) = self.borrowed.take() {
+            self.field.push_str(&line[start..end]);
+        }
+    }
+
+    /// Scans forward from `pos` in `bytes` for the next ASCII special byte in `InField` /
+    /// `InQuotedField`, bounded by [`MAX_SCAN_CHUNK`] so time-limit polling stays responsive.
+    #[inline]
+    fn scan_run_ascii(&self, dialect: &Dialect, bytes: &[u8], pos: usize) -> Option<usize> {
+        if !dialect.delimiter.is_ascii()
+            || dialect.escapechar.is_some_and(|c| !c.is_ascii())
+            || dialect.quotechar.is_some_and(|c| !c.is_ascii())
+        {
+            return None;
+        }
+        let limit = pos.saturating_add(MAX_SCAN_CHUNK).min(bytes.len());
+        let slice = &bytes[pos..limit];
+        let delim = dialect.delimiter as u8;
+        let escape = dialect.escapechar.map(|c| c as u8);
+        let quote = (dialect.quoting != Quoting::None)
+            .then(|| dialect.quotechar.map(|c| c as u8))
+            .flatten();
+        match self.state {
+            State::InField => {
+                let off = match escape {
+                    None => memchr::memchr3(delim, b'\r', b'\n', slice),
+                    Some(esc) => find_byte4(slice, delim, b'\r', b'\n', esc),
+                };
+                Some(off.map_or(limit, |o| pos + o))
+            }
+            State::InQuotedField => {
+                let off = match (quote, escape) {
+                    (Some(q), None) => memchr::memchr(q, slice),
+                    (Some(q), Some(esc)) => memchr::memchr2(q, esc, slice),
+                    (None, Some(esc)) => memchr::memchr(esc, slice),
+                    (None, None) => return None,
+                };
+                Some(off.map_or(limit, |o| pos + o))
+            }
+            _ => None,
+        }
+    }
+
+    /// Handles the end of a source line, flushing any borrowed field slice so it survives
+    /// onto the next line for multi-line records.
+    #[inline]
+    fn end_line(
+        &mut self,
+        dialect: &Dialect,
+        line: &str,
+        fields: &mut Vec<Value>,
+        heap: &HeapReader<'_>,
+    ) -> RunResult<()> {
+        self.process_char(dialect, None, Some(line), fields, heap)?;
+        self.materialize_borrowed(line);
+        Ok(())
+    }
+
     /// Feeds one character, or `None` for the end of a source line.
-    fn process_char(&mut self, c: Option<char>, fields: &mut Vec<Value>, heap: &HeapReader<'_>) -> RunResult<()> {
-        let d = self.dialect;
+    fn process_char(
+        &mut self,
+        d: &Dialect,
+        c: Option<char>,
+        line: Option<&str>,
+        fields: &mut Vec<Value>,
+        heap: &HeapReader<'_>,
+    ) -> RunResult<()> {
         // The state a line break leads to: the record is complete at end of line,
         // otherwise the rest of the terminator is swallowed.
         let after_break = |c: Option<char>| {
@@ -211,85 +397,103 @@ impl<'d> Parser<'d> {
                 Some('\n' | '\r') => self.state = State::EatCrNl,
                 Some(_) => {
                     self.state = State::StartField;
-                    return self.process_char(c, fields, heap);
+                    return self.process_char(d, c, line, fields, heap);
                 }
             },
             State::StartField => {
                 self.unquoted_field = true;
                 match c {
                     None | Some('\n' | '\r') => {
-                        self.save_field(fields, heap)?;
+                        self.save_field(d, line, fields, heap)?;
                         self.state = after_break(c);
                     }
-                    Some(ch) if self.is_quote(ch) => {
+                    Some(ch) if is_quote_char(d, ch) => {
                         self.unquoted_field = false;
                         self.state = State::InQuotedField;
                     }
                     Some(ch) if Some(ch) == d.escapechar => self.state = State::EscapedChar,
                     // Leading spaces are skipped.
                     Some(' ') if d.skipinitialspace => {}
-                    Some(ch) if ch == d.delimiter => self.save_field(fields, heap)?,
+                    Some(ch) if ch == d.delimiter => self.save_field(d, line, fields, heap)?,
                     Some(ch) => {
-                        self.add_char(ch)?;
+                        if let Some(line) = line {
+                            self.add_char(ch, line)?;
+                        }
                         self.state = State::InField;
                     }
                 }
             }
             State::EscapedChar => {
                 if let Some(ch @ ('\n' | '\r')) = c {
-                    self.add_char(ch)?;
+                    if let Some(line) = line {
+                        self.add_char(ch, line)?;
+                    }
                     self.state = State::AfterEscapedCrNl;
                 } else {
-                    self.add_char(c.unwrap_or('\n'))?;
+                    if let Some(line) = line {
+                        self.add_char(c.unwrap_or('\n'), line)?;
+                    }
                     self.state = State::InField;
                 }
             }
             State::AfterEscapedCrNl => {
                 if c.is_some() {
                     self.state = State::InField;
-                    return self.process_char(c, fields, heap);
+                    return self.process_char(d, c, line, fields, heap);
                 }
             }
             State::InField => match c {
                 None | Some('\n' | '\r') => {
-                    self.save_field(fields, heap)?;
+                    self.save_field(d, line, fields, heap)?;
                     self.state = after_break(c);
                 }
                 Some(ch) if Some(ch) == d.escapechar => self.state = State::EscapedChar,
                 Some(ch) if ch == d.delimiter => {
-                    self.save_field(fields, heap)?;
+                    self.save_field(d, line, fields, heap)?;
                     self.state = State::StartField;
                 }
-                Some(ch) => self.add_char(ch)?,
+                Some(ch) => {
+                    if let Some(line) = line {
+                        self.add_char(ch, line)?;
+                    }
+                }
             },
             State::InQuotedField => match c {
                 // The record continues on the next source line.
                 None => {}
                 Some(ch) if Some(ch) == d.escapechar => self.state = State::EscapeInQuotedField,
-                Some(ch) if self.is_quote(ch) => {
+                Some(ch) if is_quote_char(d, ch) => {
                     self.state = if d.doublequote {
                         State::QuoteInQuotedField
                     } else {
                         State::InField
                     };
                 }
-                Some(ch) => self.add_char(ch)?,
+                Some(ch) => {
+                    if let Some(line) = line {
+                        self.add_char(ch, line)?;
+                    }
+                }
             },
             State::EscapeInQuotedField => {
-                self.add_char(c.unwrap_or('\n'))?;
+                if let Some(line) = line {
+                    self.add_char(c.unwrap_or('\n'), line)?;
+                }
                 self.state = State::InQuotedField;
             }
             State::QuoteInQuotedField => match c {
-                Some(ch) if self.is_quote(ch) => {
-                    self.add_char(ch)?;
+                Some(ch) if is_quote_char(d, ch) => {
+                    if let Some(line) = line {
+                        self.add_char(ch, line)?;
+                    }
                     self.state = State::InQuotedField;
                 }
                 Some(ch) if ch == d.delimiter => {
-                    self.save_field(fields, heap)?;
+                    self.save_field(d, line, fields, heap)?;
                     self.state = State::StartField;
                 }
                 None | Some('\n' | '\r') => {
-                    self.save_field(fields, heap)?;
+                    self.save_field(d, line, fields, heap)?;
                     self.state = after_break(c);
                 }
                 Some(_) if d.strict => {
@@ -300,7 +504,9 @@ impl<'d> Parser<'d> {
                     )));
                 }
                 Some(ch) => {
-                    self.add_char(ch)?;
+                    if let Some(line) = line {
+                        self.add_char(ch, line)?;
+                    }
                     self.state = State::InField;
                 }
             },
@@ -318,40 +524,49 @@ impl<'d> Parser<'d> {
         Ok(())
     }
 
-    /// Bytes at the start of `rest` that the current field absorbs as ordinary text: up to
-    /// the next delimiter, escape or line break in a plain field, up to the next quote or
-    /// escape in a quoted one. Zero in every other state, where each character is a step.
-    fn run_len(&self, rest: &str) -> usize {
-        let d = self.dialect;
-        match self.state {
-            State::InField => {
-                rest.find(|c: char| matches!(c, '\n' | '\r') || Some(c) == d.escapechar || c == d.delimiter)
+    /// Records or appends a run of ordinary characters from `line[start..end]`, staying
+    /// zero-copy on `line` whenever the field has not been materialized into `self.field`.
+    #[inline]
+    fn add_run_slice(&mut self, line: &str, start: usize, end: usize) -> RunResult<()> {
+        let run = &line[start..end];
+        if self.field_len == 0 && self.borrowed.is_none() && self.field.is_empty() {
+            if run.len() > FIELD_SIZE_LIMIT {
+                let count = if run.is_ascii() { run.len() } else { run.chars().count() };
+                if count > FIELD_SIZE_LIMIT {
+                    return Err(field_limit_error());
+                }
+                self.field.push_str(run);
+                self.field_len = count;
+                self.field_len_exact = true;
+                return Ok(());
             }
-            State::InQuotedField => rest.find(|c: char| Some(c) == d.escapechar || self.is_quote(c)),
-            _ => Some(0),
+            if run.is_empty() {
+                return Ok(());
+            }
+            // Single-run field within `FIELD_SIZE_LIMIT` bytes: `chars <= bytes <= FIELD_SIZE_LIMIT`
+            // holds for all valid UTF-8, so skip character counting altogether.
+            self.borrowed = Some((start, end));
+            self.field_len = 1;
+            self.field_len_exact = false;
+            return Ok(());
         }
-        .unwrap_or(rest.len())
-    }
 
-    /// Whether `c` opens or closes a quoted field under this dialect.
-    fn is_quote(&self, c: char) -> bool {
-        Some(c) == self.dialect.quotechar && self.dialect.quoting != Quoting::None
-    }
-
-    /// Appends a run of ordinary characters to the current field, within the field size limit.
-    fn add_run(&mut self, run: &str) -> RunResult<()> {
-        let count = run.chars().count();
+        self.materialize_borrowed(line);
+        self.ensure_exact_field_len();
+        let count = if run.is_ascii() { run.len() } else { run.chars().count() };
         if self.field_len + count > FIELD_SIZE_LIMIT {
-            Err(field_limit_error())
-        } else {
-            self.field.push_str(run);
-            self.field_len += count;
-            Ok(())
+            return Err(field_limit_error());
         }
+        self.field.push_str(run);
+        self.field_len += count;
+        Ok(())
     }
 
     /// Appends a character to the current field, within the field size limit.
-    fn add_char(&mut self, c: char) -> RunResult<()> {
+    #[inline]
+    fn add_char(&mut self, c: char, line: &str) -> RunResult<()> {
+        self.materialize_borrowed(line);
+        self.ensure_exact_field_len();
         if self.field_len >= FIELD_SIZE_LIMIT {
             Err(field_limit_error())
         } else {
@@ -363,11 +578,22 @@ impl<'d> Parser<'d> {
 
     /// Closes the current field: an unquoted empty field is `None` under `QUOTE_NOTNULL` /
     /// `QUOTE_STRINGS`, an unquoted non-empty one a `float` under `QUOTE_NONNUMERIC` / `QUOTE_STRINGS`.
-    fn save_field(&mut self, fields: &mut Vec<Value>, heap: &HeapReader<'_>) -> RunResult<()> {
-        let quoting = self.dialect.quoting;
+    fn save_field(
+        &mut self,
+        dialect: &Dialect,
+        line: Option<&str>,
+        fields: &mut Vec<Value>,
+        heap: &HeapReader<'_>,
+    ) -> RunResult<()> {
+        let text: &str = if let Some((start, end)) = self.borrowed.take() {
+            &line.expect("borrowed field belongs to current line")[start..end]
+        } else {
+            self.field.as_str()
+        };
+        let quoting = dialect.quoting;
         let unquoted = self.unquoted_field;
         let numeric = unquoted && self.field_len != 0 && matches!(quoting, Quoting::Nonnumeric | Quoting::Strings);
-        let number = numeric.then(|| parse_f64_from_str(&self.field)).transpose()?;
+        let number = numeric.then(|| parse_f64_from_str(text)).transpose()?;
         heap.tracker()
             .check_growth(fields.len(), fields.capacity(), VALUE_SIZE)?;
         let value = if let Some(number) = number {
@@ -375,18 +601,51 @@ impl<'d> Parser<'d> {
         } else if unquoted && self.field_len == 0 && matches!(quoting, Quoting::Notnull | Quoting::Strings) {
             Value::None
         } else {
-            // From the slice: one exact-size allocation, and the buffer keeps its capacity.
-            Value::from_str(self.field.as_str(), heap)
+            Value::from_str(text, heap)
         };
         self.field.clear();
         self.field_len = 0;
+        self.field_len_exact = true;
         self.unquoted_field = false;
         fields.push(value);
         Ok(())
     }
 }
 
+/// Whether `c` opens or closes a quoted field under `dialect`.
+#[inline]
+fn is_quote_char(dialect: &Dialect, c: char) -> bool {
+    Some(c) == dialect.quotechar && dialect.quoting != Quoting::None
+}
+
 /// The `_csv.Error` for a field past [`FIELD_SIZE_LIMIT`].
 fn field_limit_error() -> RunError {
     ExcType::csv_error(format!("field larger than field limit ({FIELD_SIZE_LIMIT})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_byte4_matches_scalar_scan_for_every_byte_and_lane() {
+        let targets = (b',', b'"', b'\r', b'\n');
+        for lane in 0..8usize {
+            for byte in 0u8..=u8::MAX {
+                let mut chunk = [b'a'; 8];
+                chunk[lane] = byte;
+                let got = find_byte4(&chunk, targets.0, targets.1, targets.2, targets.3);
+                let expected = matches!(byte, b',' | b'"' | b'\r' | b'\n').then_some(lane);
+                assert_eq!(got, expected, "8-byte mismatch for lane={lane}, byte=0x{byte:02x}");
+            }
+        }
+        // Long slice (>= 16 bytes) exercising both SWAR loop and tail.
+        let mut long = vec![b'x'; 37];
+        assert_eq!(find_byte4(&long, b',', b'"', b'\r', b'\n'), None);
+        for pos in 0..long.len() {
+            long[pos] = b'\n';
+            assert_eq!(find_byte4(&long, b',', b'"', b'\r', b'\n'), Some(pos));
+            long[pos] = b'x';
+        }
+    }
 }

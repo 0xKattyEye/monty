@@ -16,7 +16,7 @@ use crate::{
         CsvObject, Dict, List, PyTrait, Set,
         csv::{
             Dialect,
-            writer::{terminator_chars, writerow_now},
+            writer::{TerminatorMatcher, clear_values, writerow_now},
         },
         iter::collect_iterable,
     },
@@ -41,6 +41,67 @@ pub(crate) struct DictReader {
     /// width when a name repeats, since the repeat overwrites its slot; zero before any row.
     #[serde(skip)]
     dict_hint: usize,
+    /// Cached owned field names to avoid re-reading and reallocating `Vec<Value>` on every row.
+    #[serde(skip)]
+    pub(super) fieldnames_cache: Option<FieldnamesCache>,
+}
+
+/// Cached owned copy of `DictReader.fieldnames`, verified against the live attribute before use.
+#[derive(Debug)]
+pub(super) struct FieldnamesCache {
+    source: Value,
+    names: Vec<Value>,
+}
+
+impl<C: ContainsHeap> DropWithContext<C> for FieldnamesCache {
+    fn drop_with(self, ctx: &mut C) {
+        self.source.drop_with(ctx);
+        self.names.drop_with(ctx);
+    }
+}
+
+impl FieldnamesCache {
+    fn for_each_child_id(&self, mut on_child: impl FnMut(HeapId)) {
+        if let Value::Ref(id) = &self.source {
+            on_child(*id);
+        }
+        for name in &self.names {
+            if let Value::Ref(id) = name {
+                on_child(*id);
+            }
+        }
+    }
+
+    fn py_dec_ref_ids(&mut self, stack: &mut Vec<HeapId>) {
+        self.source.py_dec_ref_ids(stack);
+        for name in &mut self.names {
+            name.py_dec_ref_ids(stack);
+        }
+    }
+
+    fn is_current(&self, fieldnames: &Value, vm: &VM<'_>) -> bool {
+        self.source.is(fieldnames)
+            && match fieldnames {
+                Value::Ref(id) => match vm.heap.get(*id) {
+                    HeapData::List(list) => {
+                        let items = list.items();
+                        items.len() == self.names.len()
+                            && self
+                                .names
+                                .iter()
+                                .enumerate()
+                                .all(|(i, name)| items.map_item(i, |item| item.is(name)))
+                    }
+                    HeapData::Tuple(_)
+                    | HeapData::Str(_)
+                    | HeapData::Bytes(_)
+                    | HeapData::Range(_)
+                    | HeapData::FrozenSet(_) => true,
+                    _ => false,
+                },
+                _ => true,
+            }
+    }
 }
 
 impl DictReader {
@@ -59,6 +120,7 @@ impl DictReader {
             dialect,
             line_num: 0,
             dict_hint: 0,
+            fieldnames_cache: None,
         }
     }
 
@@ -78,6 +140,9 @@ impl DictReader {
                 on_child(*id);
             }
         }
+        if let Some(cache) = &self.fieldnames_cache {
+            cache.for_each_child_id(on_child);
+        }
     }
 
     /// Releases every owned reference (mirrors `for_each_child_id`).
@@ -89,6 +154,25 @@ impl DictReader {
         self.restkey.py_dec_ref_ids(stack);
         self.restval.py_dec_ref_ids(stack);
         self.dialect.py_dec_ref_ids(stack);
+        if let Some(cache) = &mut self.fieldnames_cache {
+            cache.py_dec_ref_ids(stack);
+        }
+    }
+}
+
+/// Local row-building state held in a single `DropGuard` so `dict`, `items`, and `cache`
+/// can be borrowed disjointly alongside `&mut VM` without leaking on error.
+struct RowBuildState {
+    cache: FieldnamesCache,
+    items: Vec<Value>,
+    dict: Dict,
+}
+
+impl<C: ContainsHeap> DropWithContext<C> for RowBuildState {
+    fn drop_with(self, ctx: &mut C) {
+        self.cache.drop_with(ctx);
+        self.items.drop_with(ctx);
+        self.dict.drop_with(ctx);
     }
 }
 
@@ -147,13 +231,16 @@ pub(super) fn reader_fieldnames<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut V
         )
     };
     defer_drop!(reader, vm);
-    if unset && let Some(header) = next_row(reader, vm)? {
+    if unset && let Some((header, _)) = next_row(reader, vm)? {
         let header = List::allocate(header, vm.heap);
         let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) else {
             unreachable!("dispatched on CsvObject::DictReader")
         };
         // The source iterator may have assigned fieldnames while yielding the header.
-        dict_reader.fieldnames.replace(header).drop_with(vm);
+        let old_header = dict_reader.fieldnames.replace(header);
+        let old_cache = dict_reader.fieldnames_cache.take();
+        old_header.drop_with(vm);
+        old_cache.drop_with(vm);
     }
     let line_num = reader_line_num(reader, vm);
     if let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) {
@@ -176,57 +263,79 @@ pub(super) fn reader_next<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>)
         // Used only for its side effect of reading the header, as in CPython.
         reader_fieldnames(obj, vm)?.drop_with(vm);
     }
-    let (reader, fieldnames, restkey, restval, dict_hint) = {
+    let (reader, dict_hint) = {
         let CsvObject::DictReader(dict_reader) = obj.get(vm.heap) else {
             unreachable!("dispatched on CsvObject::DictReader")
         };
-        (
-            dict_reader.reader.clone_with_heap(vm.heap),
-            dict_reader
+        (dict_reader.reader.clone_with_heap(vm.heap), dict_reader.dict_hint)
+    };
+    defer_drop!(reader, vm);
+
+    let Some((items, mut line_num)) = next_row(reader, vm)? else {
+        return Ok(None);
+    };
+    let (items, vm) = {
+        let mut items_guard = DropGuard::new(items, vm);
+        let (items, vm) = items_guard.as_parts_mut();
+        // Blank lines yield empty rows, which CPython skips here. A native loop over the
+        // source, so it polls the clock: an endless run of blank lines must still time out.
+        let mut skipped = 0usize;
+        while items.is_empty() {
+            vm.heap.tracker().check_time_every(skipped)?;
+            skipped += 1;
+            let Some((next, next_line_num)) = next_row(reader, vm)? else {
+                return Ok(None);
+            };
+            line_num = next_line_num;
+            mem::replace(items, next).drop_with(vm);
+        }
+        items_guard.into_parts()
+    };
+
+    // Refresh `fieldnames_cache` only if `self.fieldnames` was reassigned or mutated,
+    // update `line_num`, and move the cache out into a local guard so `dict.set(..., vm)`
+    // can run without holding a borrow on `vm.heap`.
+    let cache_current = {
+        let CsvObject::DictReader(dict_reader) = obj.get(vm.heap) else {
+            unreachable!("dispatched on CsvObject::DictReader")
+        };
+        matches!(
+            (&dict_reader.fieldnames, &dict_reader.fieldnames_cache),
+            (Some(names), Some(cache)) if cache.is_current(names, vm)
+        )
+    };
+    let existing_cache = {
+        let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) else {
+            unreachable!("dispatched on CsvObject::DictReader")
+        };
+        dict_reader.line_num = line_num;
+        if cache_current {
+            dict_reader.fieldnames_cache.take()
+        } else {
+            None
+        }
+    };
+    let cache = if let Some(cache) = existing_cache {
+        cache
+    } else {
+        let fieldnames = match obj.get(vm.heap) {
+            CsvObject::DictReader(dict_reader) => dict_reader
                 .fieldnames
                 .as_ref()
                 .map_or(Value::None, |names| names.clone_with_heap(vm.heap)),
-            dict_reader.restkey.clone_with_heap(vm.heap),
-            dict_reader.restval.clone_with_heap(vm.heap),
-            dict_reader.dict_hint,
-        )
-    };
-    defer_drop!(reader, vm);
-    defer_drop!(fieldnames, vm);
-    defer_drop!(restkey, vm);
-    defer_drop!(restval, vm);
-
-    let Some(items) = next_row(reader, vm)? else {
-        return Ok(None);
-    };
-    let mut items_guard = DropGuard::new(items, vm);
-    let (items, vm) = items_guard.as_parts_mut();
-    let line_num = reader_line_num(reader, vm);
-    if let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) {
-        dict_reader.line_num = line_num;
-    }
-    // Blank lines yield empty rows, which CPython skips here. A native loop over the
-    // source, so it polls the clock: an endless run of blank lines must still time out.
-    let mut skipped = 0usize;
-    while items.is_empty() {
-        vm.heap.tracker().check_time_every(skipped)?;
-        skipped += 1;
-        let Some(next) = next_row(reader, vm)? else {
-            return Ok(None);
+            _ => unreachable!("dispatched on CsvObject::DictReader"),
         };
-        mem::replace(items, next).drop_with(vm);
-    }
-    // CPython reads `self.fieldnames` to build the dict, and the property refreshes `line_num`.
-    let line_num = reader_line_num(reader, vm);
-    if let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) {
-        dict_reader.line_num = line_num;
-    }
+        defer_drop!(fieldnames, vm);
+        let names = fieldnames_items(fieldnames, vm)?;
+        let mut names_guard = DropGuard::new(names, vm);
+        let (names, vm) = names_guard.as_parts_mut();
+        FieldnamesCache {
+            source: fieldnames.clone_with_heap(vm.heap),
+            names: mem::take(names),
+        }
+    };
 
-    let names = fieldnames_items(fieldnames, vm)?;
-    let mut names_guard = DropGuard::new(names, vm);
-    let (names, vm) = names_guard.as_parts_mut();
-
-    let (name_count, item_count) = (names.len(), items.len());
+    let (name_count, item_count) = (cache.names.len(), items.len());
     // The last row's key count predicts this one's; the first row assumes distinct names.
     let capacity = if dict_hint == 0 { name_count } else { dict_hint };
     // The table is sized up front from a width the caller controls, so charge it as a
@@ -234,39 +343,59 @@ pub(super) fn reader_next<'h>(obj: &HeapReadMut<'h, CsvObject>, vm: &mut VM<'h>)
     vm.heap
         .tracker()
         .check_allocation(capacity.saturating_mul(2 * VALUE_SIZE))?;
-    let mut dict_guard = DropGuard::new(Dict::with_capacity(capacity), vm);
-    let (dict, vm) = dict_guard.as_parts_mut();
+    let mut build_guard = DropGuard::new(
+        RowBuildState {
+            cache,
+            items,
+            dict: Dict::with_capacity(capacity),
+        },
+        vm,
+    );
+    let (state, vm) = build_guard.as_parts_mut();
     // `dict(zip(fieldnames, row))`: the surplus of the longer side stays behind.
     let paired = name_count.min(item_count);
     {
-        let names = names.drain(..paired);
-        defer_drop_mut!(names, vm);
-        let items = items.drain(..paired);
-        defer_drop_mut!(items, vm);
-        for (name, item) in names.by_ref().zip(items.by_ref()) {
-            if let Some(old) = dict.set(name, item, vm)? {
+        let items_iter = state.items.drain(..paired);
+        defer_drop_mut!(items_iter, vm);
+        for (index, item) in items_iter.enumerate() {
+            let key = state.cache.names[index].clone_with_heap(vm.heap);
+            if let Some(old) = state.dict.set(key, item, vm)? {
                 old.drop_with(vm);
             }
         }
     }
     if name_count < item_count {
-        let extra = List::allocate(mem::take(items), vm.heap);
-        if let Some(old) = dict.set(restkey.clone_with_heap(vm.heap), extra, vm)? {
+        let restkey = match obj.get(vm.heap) {
+            CsvObject::DictReader(dict_reader) => dict_reader.restkey.clone_with_heap(vm.heap),
+            _ => unreachable!("dispatched on CsvObject::DictReader"),
+        };
+        let extra = List::allocate(mem::take(&mut state.items), vm.heap);
+        if let Some(old) = state.dict.set(restkey, extra, vm)? {
             old.drop_with(vm);
         }
-    } else {
-        let names = names.drain(..);
-        defer_drop_mut!(names, vm);
-        for name in names.by_ref() {
-            if let Some(old) = dict.set(name, restval.clone_with_heap(vm.heap), vm)? {
+    } else if name_count > item_count {
+        let restval = match obj.get(vm.heap) {
+            CsvObject::DictReader(dict_reader) => dict_reader.restval.clone_with_heap(vm.heap),
+            _ => unreachable!("dispatched on CsvObject::DictReader"),
+        };
+        defer_drop!(restval, vm);
+        for name in &state.cache.names[paired..] {
+            let key = name.clone_with_heap(vm.heap);
+            let val = restval.clone_with_heap(vm.heap);
+            if let Some(old) = state.dict.set(key, val, vm)? {
                 old.drop_with(vm);
             }
         }
     }
-    let (dict, vm) = dict_guard.into_parts();
+    let (RowBuildState { cache, items, dict }, vm) = build_guard.into_parts();
+    debug_assert!(items.is_empty());
     let key_count = dict.len();
     if let CsvObject::DictReader(dict_reader) = obj.get_mut(vm.heap) {
         dict_reader.dict_hint = key_count;
+        let old_cache = dict_reader.fieldnames_cache.replace(cache);
+        old_cache.drop_with(vm);
+    } else {
+        cache.drop_with(vm);
     }
     Ok(Some(Value::allocate(dict, vm.heap)))
 }
@@ -356,15 +485,20 @@ pub(super) fn writer_writerows<'h>(
     } else {
         let iterator = rowdicts.py_iter(vm)?.require_synchronous(vm)?;
         defer_drop!(iterator, vm);
-        let terminator_chars = terminator_chars(&dialect.lineterminator);
+        let matcher = TerminatorMatcher::from_lineterminator(&dialect.lineterminator);
         let mut line = StringBuilder::new(vm.heap.tracker());
         // One view across the loop: its step count is what polls the time limit.
         let mut rows = iterator.read(vm);
+        let mut items_buf: Vec<Value> = Vec::new();
         while let Some(rowdict) = rows.py_next(vm)? {
             defer_drop!(rowdict, vm);
-            let items = dict_to_list(obj, spec, rowdict, vm)?;
-            defer_drop!(items, vm);
-            writerow_now(target, write, &dialect, &terminator_chars, items, &mut line, vm)?;
+            let mut items_guard = DropGuard::new(items_buf, vm);
+            let (items, vm) = items_guard.as_parts_mut();
+            dict_to_list_into(obj, spec, rowdict, items, vm)?;
+            writerow_now(target, write, &dialect, &matcher, items, &mut line, vm)?;
+            clear_values(items, vm);
+            let (items, _vm) = items_guard.into_parts();
+            items_buf = items;
         }
         Ok(CallResult::Value(Value::None))
     }
@@ -382,6 +516,11 @@ struct RowSpec {
     extrasaction: Value,
     names: Vec<Value>,
     known: Option<Value>,
+    /// Number of distinct keys in `known` (equals `names.len()` when fieldnames are unique).
+    known_len: usize,
+    /// `true` when every fieldname is a built-in hashable primitive (no custom `__hash__`/`__eq__`),
+    /// enabling the exact subset check during the `dict_get` pass without extra allocations.
+    all_primitive_keys: bool,
 }
 
 impl<C: ContainsHeap> DropWithContext<C> for RowSpec {
@@ -415,11 +554,13 @@ impl RowSpec {
         }
         let mut names_guard = DropGuard::new(fieldnames_items(fieldnames, vm)?, vm);
         let (names, vm) = names_guard.as_parts_mut();
-        let known = if raise_on_extra {
-            Some(known_names(names, vm)?)
+        let (known, known_len) = if raise_on_extra {
+            let (set, len) = known_names(names, vm)?;
+            (Some(set), len)
         } else {
-            None
+            (None, 0)
         };
+        let all_primitive_keys = names.iter().all(|name| is_primitive_key(name, vm));
         let (names, vm) = names_guard.into_parts();
         Ok(Self {
             fieldnames: fieldnames.clone_with_heap(vm.heap),
@@ -427,6 +568,8 @@ impl RowSpec {
             extrasaction: extrasaction.clone_with_heap(vm.heap),
             names,
             known,
+            known_len,
+            all_primitive_keys,
         })
     }
 
@@ -460,16 +603,37 @@ impl RowSpec {
     }
 }
 
-/// `set(fieldnames)`, which the `extrasaction='raise'` check subtracts the row's keys
-/// through as CPython does, so the names must be hashable.
-fn known_names(names: &[Value], vm: &mut VM<'_>) -> RunResult<Value> {
+/// Returns `true` when `value` is a built-in hashable primitive whose hash/equality cannot
+/// execute user Python code or raise.
+#[inline]
+fn is_primitive_key(value: &Value, vm: &VM<'_>) -> bool {
+    match value {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::InternString(_)
+        | Value::InlineString(_)
+        | Value::InternLongInt(_) => true,
+        Value::Ref(id) => matches!(
+            vm.heap.get(*id),
+            HeapData::Str(_) | HeapData::LongInt(_) | HeapData::Bytes(_)
+        ),
+        _ => false,
+    }
+}
+
+/// `set(fieldnames)`, returning the allocated set and its distinct element count so the
+/// `'raise'` check can verify uniqueness and hashability as CPython does.
+fn known_names(names: &[Value], vm: &mut VM<'_>) -> RunResult<(Value, usize)> {
     let mut known_guard = DropGuard::new(Set::new(), vm);
     let (known, vm) = known_guard.as_parts_mut();
     for name in names {
         known.add(name.clone_with_heap(vm.heap), vm)?;
     }
+    let len = known.len();
     let (known, vm) = known_guard.into_parts();
-    Ok(Value::allocate(known, vm.heap))
+    Ok((Value::allocate(known, vm.heap), len))
 }
 
 /// `DictWriter._dict_to_list`: `rowdict.get(key, restval)` for each field name, after the
@@ -483,6 +647,20 @@ fn dict_to_list<'h>(
     rowdict: &Value,
     vm: &mut VM<'h>,
 ) -> RunResult<Vec<Value>> {
+    let mut items_guard = DropGuard::new(Vec::new(), vm);
+    let (items, vm) = items_guard.as_parts_mut();
+    dict_to_list_into(obj, spec, rowdict, items, vm)?;
+    Ok(items_guard.into_inner())
+}
+
+/// Populates `items` with the row's values in `fieldnames` order, reusing `items`'s buffer.
+fn dict_to_list_into<'h>(
+    obj: &HeapRead<'h, CsvObject>,
+    spec: &mut Option<RowSpec>,
+    rowdict: &Value,
+    items: &mut Vec<Value>,
+    vm: &mut VM<'h>,
+) -> RunResult<()> {
     let current = dict_writer_part(obj, vm, |writer| {
         spec.as_ref()
             .is_some_and(|spec| spec.is_current(&writer.fieldnames, &writer.restval, &writer.extrasaction, vm))
@@ -498,22 +676,34 @@ fn dict_to_list<'h>(
     let Some(dict) = row_dict(rowdict, vm) else {
         return Err(dict_method_missing(rowdict, raise_on_extra, vm));
     };
-    if let Some(known) = &spec.known {
+    let dict_len = dict.get(vm.heap).len();
+    let defer_extra_check = spec.all_primitive_keys && spec.known_len == spec.names.len();
+    if !defer_extra_check && let Some(known) = &spec.known {
         check_extra_keys(&dict, known, vm)?;
     }
-    // One list per row: `writerows` on a file keeps every row's list until the single
-    // write, so each is preflighted against the usage so far.
+    // One list per row when called from `writerow`; reused capacity in `writerows`.
     vm.heap.tracker().check_allocation(spec.names.len() * VALUE_SIZE)?;
-    let mut items_guard = DropGuard::new(Vec::with_capacity(spec.names.len()), vm);
-    let (items, vm) = items_guard.as_parts_mut();
+    items.reserve(spec.names.len());
+    let mut found = 0usize;
     for name in &spec.names {
         let value = match dict.dict_get(name, vm)? {
-            Some(value) => value,
+            Some(value) => {
+                found += 1;
+                value
+            }
             None => spec.restval.clone_with_heap(vm.heap),
         };
         items.push(value);
     }
-    Ok(items_guard.into_inner())
+    // When `fieldnames` are unique primitive keys, `found == dict_len` proves every key in
+    // `rowdict` is in `fieldnames` without allocating a key snapshot or re-hashing into `known`.
+    if defer_extra_check
+        && found != dict_len
+        && let Some(known) = &spec.known
+    {
+        check_extra_keys(&dict, known, vm)?;
+    }
+    Ok(())
 }
 
 /// The row as a dict, or `None` when it is anything else (see [`dict_method_missing`]).
@@ -609,9 +799,9 @@ fn dict_writer_part<'h, T>(obj: &HeapRead<'h, CsvObject>, vm: &VM<'h>, part: imp
     part(writer)
 }
 
-/// The next record's fields from the wrapped `_csv.reader`, taken as a vector rather than
-/// through `next()` so no list is built and discarded per row.
-fn next_row(reader: &Value, vm: &mut VM<'_>) -> RunResult<Option<Vec<Value>>> {
+/// The next record's fields and updated `line_num` from the wrapped `_csv.reader`,
+/// taken directly without allocating an intermediate list.
+fn next_row(reader: &Value, vm: &mut VM<'_>) -> RunResult<Option<(Vec<Value>, u64)>> {
     let Some(reader_obj) = reader.read_as::<CsvObject>(vm.heap) else {
         return Err(RunError::internal("DictReader: reader is not a _csv.reader"));
     };

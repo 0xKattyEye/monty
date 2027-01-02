@@ -203,7 +203,10 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, CsvObject> {
                     Value::None => None,
                     names => Some(names),
                 };
-                mem::replace(&mut reader.fieldnames, names).drop_with(vm);
+                let old_cache = reader.fieldnames_cache.take();
+                let old_names = mem::replace(&mut reader.fieldnames, names);
+                old_names.drop_with(vm);
+                old_cache.drop_with(vm);
                 return Ok(());
             }
             (CsvObject::DictReader(reader), Some(StaticStrings::Restkey)) => &mut reader.restkey,
