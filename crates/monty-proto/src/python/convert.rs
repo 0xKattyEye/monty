@@ -141,12 +141,18 @@ pub(super) fn py_timedelta_to_monty(delta: &Bound<'_, PyDelta>) -> MontyTimeDelt
 
 /// Converts a Monty timezone payload to a native Python `datetime.timezone`.
 pub(super) fn monty_timezone_to_py(py: Python<'_>, timezone: &MontyTimeZone) -> PyResult<Py<PyAny>> {
-    if timezone.offset_seconds == 0 && timezone.name.is_none() {
+    monty_timezone_to_py_parts(py, timezone.offset_seconds, timezone.name.as_deref())
+}
+
+/// Builds a native Python `datetime.timezone` from borrowed offset and optional name,
+/// avoiding cloning `timezone_name` when converting `MontyTime` / `MontyDateTime`.
+fn monty_timezone_to_py_parts(py: Python<'_>, offset_seconds: i32, name: Option<&str>) -> PyResult<Py<PyAny>> {
+    if offset_seconds == 0 && name.is_none() {
         return Ok(PyTzInfo::utc(py)?.to_owned().into_any().unbind());
     }
 
-    let offset = PyDelta::new(py, 0, timezone.offset_seconds, 0, true)?;
-    match timezone.name.as_deref() {
+    let offset = PyDelta::new(py, 0, offset_seconds, 0, true)?;
+    match name {
         None => PyTzInfo::fixed_offset(py, offset)
             .map(Bound::into_any)
             .map(Bound::unbind),
@@ -183,15 +189,9 @@ pub(super) fn py_timezone_to_monty(obj: &Bound<'_, PyAny>) -> PyResult<MontyTime
 /// A name with no offset cannot be built: `datetime.timezone` has no such form,
 /// and the wire rejects the pair, so it can only come from a hand-built value.
 pub(super) fn monty_time_to_py(py: Python<'_>, time: &MontyTime) -> PyResult<Py<PyAny>> {
-    let tzinfo_obj = match (time.offset_seconds, &time.timezone_name) {
+    let tzinfo_obj = match (time.offset_seconds, time.timezone_name.as_deref()) {
         (None, None) => None,
-        (Some(offset_seconds), timezone_name) => Some(monty_timezone_to_py(
-            py,
-            &MontyTimeZone {
-                offset_seconds,
-                name: timezone_name.clone(),
-            },
-        )?),
+        (Some(offset_seconds), timezone_name) => Some(monty_timezone_to_py_parts(py, offset_seconds, timezone_name)?),
         (None, Some(_)) => {
             return Err(PyTypeError::new_err("invalid Monty time: timezone name without offset"));
         }
@@ -215,7 +215,7 @@ pub(super) fn monty_time_to_py(py: Python<'_>, time: &MontyTime) -> PyResult<Py<
 
 /// Converts a Monty datetime payload to a native Python `datetime.datetime`.
 pub(super) fn monty_datetime_to_py(py: Python<'_>, datetime: &MontyDateTime) -> PyResult<Py<PyAny>> {
-    match (datetime.offset_seconds, &datetime.timezone_name) {
+    match (datetime.offset_seconds, datetime.timezone_name.as_deref()) {
         (None, None) => PyDateTime::new(
             py,
             datetime.year,
@@ -230,13 +230,7 @@ pub(super) fn monty_datetime_to_py(py: Python<'_>, datetime: &MontyDateTime) -> 
         .map(Bound::into_any)
         .map(Bound::unbind),
         (Some(offset_seconds), timezone_name) => {
-            let tzinfo_obj = monty_timezone_to_py(
-                py,
-                &MontyTimeZone {
-                    offset_seconds,
-                    name: timezone_name.clone(),
-                },
-            )?;
+            let tzinfo_obj = monty_timezone_to_py_parts(py, offset_seconds, timezone_name)?;
             let tzinfo = tzinfo_obj.bind(py).cast::<PyTzInfo>()?;
             PyDateTime::new(
                 py,
@@ -506,9 +500,11 @@ pub trait CoroutineFunctionExt {
 
 impl CoroutineFunctionExt for Bound<'_, PyAny> {
     fn is_coroutine_function(&self) -> bool {
+        static IS_COROUTINE_FUNCTION: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         let py = self.py();
-        py.import(intern!(py, "inspect"))
-            .and_then(|inspect| inspect.call_method1(intern!(py, "iscoroutinefunction"), (self,)))
+        IS_COROUTINE_FUNCTION
+            .import(py, "inspect", "iscoroutinefunction")
+            .and_then(|func| func.call1((self,)))
             .and_then(|result| result.is_truthy())
             .unwrap_or(false)
     }
@@ -519,4 +515,43 @@ pub fn get_docstring(f: &Bound<'_, PyAny>) -> Option<String> {
     f.getattr(intern!(f.py(), "__doc__"))
         .and_then(|d| d.extract::<String>())
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monty_time_and_datetime_timezone_parts_roundtrip() {
+        Python::initialize();
+        Python::attach(|py| {
+            let tz_time = MontyTime {
+                hour: 12,
+                minute: 30,
+                second: 0,
+                microsecond: 0,
+                offset_seconds: Some(3600),
+                timezone_name: Some("UTC+1".to_owned()),
+                fold: 0,
+            };
+            let py_time = monty_time_to_py(py, &tz_time).unwrap();
+            let back_time = py_time_to_monty(py_time.bind(py).cast::<PyTime>().unwrap()).unwrap();
+            assert_eq!(back_time, MontyNode::Time(tz_time));
+
+            let tz_dt = MontyDateTime {
+                year: 2026,
+                month: 1,
+                day: 2,
+                hour: 12,
+                minute: 30,
+                second: 0,
+                microsecond: 0,
+                offset_seconds: Some(3600),
+                timezone_name: Some("UTC+1".to_owned()),
+            };
+            let py_dt = monty_datetime_to_py(py, &tz_dt).unwrap();
+            let back_dt = py_datetime_to_monty(py_dt.bind(py).cast::<PyDateTime>().unwrap()).unwrap();
+            assert_eq!(back_dt, MontyNode::DateTime(tz_dt));
+        });
+    }
 }

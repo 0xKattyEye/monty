@@ -15,7 +15,7 @@ use pyo3::{
     sync::PyOnceLock,
     types::{
         PyBool, PyBytes, PyComplex, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDict, PyFloat, PyFrozenSet, PyInt,
-        PyList, PyModule, PySet, PyString, PyTime, PyTuple, PyType,
+        PyList, PySet, PyString, PyTime, PyTuple, PyType,
     },
 };
 
@@ -35,12 +35,42 @@ use super::{
     std_type_proxy::PyMontyStdTypeProxy,
 };
 
+/// Fast path for [`py_to_monty`] when `obj` is a common leaf value that cannot participate
+/// in cycles or sharing, bypassing `GraphEncoder` and its `HashMap` / stack setup completely.
+fn try_leaf_to_monty(obj: &Bound<'_, PyAny>) -> PyResult<Option<MontyObject>> {
+    if obj.is_none() {
+        return Ok(Some(MontyObject::none()));
+    }
+    if let Ok(bool) = obj.cast::<PyBool>() {
+        return Ok(Some(MontyObject::bool(bool.is_true())));
+    }
+    if let Ok(int) = obj.cast::<PyInt>() {
+        return match int.extract::<i64>() {
+            Ok(i) => Ok(Some(MontyObject::int(i))),
+            Err(_) => Ok(Some(MontyObject::bigint(int.extract::<BigInt>()?))),
+        };
+    }
+    if let Ok(float) = obj.cast::<PyFloat>() {
+        return Ok(Some(MontyObject::float(float.extract()?)));
+    }
+    if let Ok(string) = obj.cast::<PyString>() {
+        return Ok(Some(MontyObject::string(string.extract::<String>()?)));
+    }
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
+        return Ok(Some(MontyObject::bytes(bytes.extract::<Vec<u8>>()?)));
+    }
+    Ok(None)
+}
+
 /// Encodes one host value as its own arena; unsupported types raise `TypeError`.
 ///
 /// The single-value form of [`GraphEncoder`]: a return value, a resumed
 /// lookup, an OS-call result. Values that share one message (a feed's inputs)
 /// go through one encoder so their sharing survives.
 pub fn py_to_monty(obj: &Bound<'_, PyAny>, store: &InstanceStore) -> PyResult<MontyObject> {
+    if let Some(leaf) = try_leaf_to_monty(obj)? {
+        return Ok(leaf);
+    }
     let mut encoder = GraphEncoder::new(obj.py(), store);
     let root = encoder.push(obj)?;
     Ok(encoder.finish_object(root))
@@ -109,7 +139,12 @@ impl<'a, 'py> GraphEncoder<'a, 'py> {
         loop {
             // descend until a leaf, a memo hit, or an empty container
             let mut done = match self.step(next)? {
-                Step::Done(id) => id,
+                Step::Done(id) => {
+                    if stack.is_empty() {
+                        return Ok(id);
+                    }
+                    id
+                }
                 Step::Enter(mut frame) => match frame.children.next() {
                     Some(child) => {
                         stack.push(frame);
@@ -189,8 +224,10 @@ impl<'a, 'py> GraphEncoder<'a, 'py> {
         } else if let Ok(list) = obj.cast::<PyList>() {
             self.enter(obj, |_| Ok((Pending::List, values(list.iter()))))
         } else if let Ok(tuple) = obj.cast::<PyTuple>() {
-            // a namedtuple (detected by `_fields`) carries its type name
-            if let Ok(fields) = obj.getattr(intern!(py, "_fields"))
+            // Only tuple subclasses (such as namedtuples) can carry `_fields`; checking
+            // `is_exact_instance_of::<PyTuple>()` avoids allocating an `AttributeError` on every plain tuple.
+            if !obj.is_exact_instance_of::<PyTuple>()
+                && let Ok(fields) = obj.getattr(intern!(py, "_fields"))
                 && let Ok(fields) = fields.cast::<PyTuple>()
             {
                 let type_name = namedtuple_type_name(obj)?;
@@ -208,7 +245,7 @@ impl<'a, 'py> GraphEncoder<'a, 'py> {
             self.enter(obj, |_| Ok((Pending::FrozenSet, values(frozenset.iter()))))
         } else if obj.is(py.Ellipsis()) {
             Ok(self.leaf(MontyNode::Ellipsis))
-        } else if obj.is(PyModule::import(py, "builtins")?.getattr("NotImplemented")?) {
+        } else if obj.is(py.NotImplemented()) {
             Ok(self.leaf(MontyNode::NotImplemented))
         } else if let Ok(datetime) = obj.cast::<PyDateTime>() {
             Ok(self.leaf(py_datetime_to_monty(datetime)?))
@@ -391,24 +428,26 @@ impl<'a, 'py> GraphEncoder<'a, 'py> {
 
     /// Builds a container's node once every child id is known.
     fn complete(&mut self, frame: Frame<'py>) -> NodeId {
-        let ids = frame.ids;
         let node = match frame.pending {
-            Pending::List => MontyNode::List(ids),
-            Pending::Tuple => MontyNode::Tuple(ids),
-            Pending::Set => MontyNode::Set(ids),
-            Pending::FrozenSet => MontyNode::FrozenSet(ids),
+            Pending::List => MontyNode::List(frame.ids.into_flat()),
+            Pending::Tuple => MontyNode::Tuple(frame.ids.into_flat()),
+            Pending::Set => MontyNode::Set(frame.ids.into_flat()),
+            Pending::FrozenSet => MontyNode::FrozenSet(frame.ids.into_flat()),
             Pending::NamedTuple { type_name, field_names } => MontyNode::NamedTuple {
                 type_name,
                 field_names,
-                values: ids,
+                values: frame.ids.into_flat(),
             },
-            Pending::Dict => MontyNode::Dict(id_pairs(&ids)),
-            Pending::ClassType(class_type) => ClassTypeSource::node_from(class_type, id_pairs(&ids)),
-            Pending::ClassInstance { instance_id } => MontyNode::ClassInstance {
-                class_type: ids[0],
-                instance_id,
-                attrs: id_pairs(&ids[1..]),
-            },
+            Pending::Dict => MontyNode::Dict(frame.ids.into_pairs()),
+            Pending::ClassType(class_type) => ClassTypeSource::node_from(class_type, frame.ids.into_pairs()),
+            Pending::ClassInstance { instance_id } => {
+                let (class_type, attrs) = frame.ids.into_class_instance();
+                MontyNode::ClassInstance {
+                    class_type,
+                    instance_id,
+                    attrs,
+                }
+            }
         };
         let attr_less_class = match &node {
             MontyNode::ClassType(class) if class.attrs.is_empty() => Some(class.id),
@@ -440,6 +479,98 @@ enum Child<'py> {
     ClassType(ClassTypeSource<'py>),
 }
 
+/// Child node ids accumulated while walking a container, storing key/value pairs
+/// directly so dicts, classes and class instances avoid an extra `Vec<(NodeId, NodeId)>` copy.
+enum ChildIds {
+    Flat(Vec<NodeId>),
+    Pairs {
+        pairs: Vec<(NodeId, NodeId)>,
+        pending_key: Option<NodeId>,
+    },
+    ClassInstance {
+        class_type: Option<NodeId>,
+        attrs: Vec<(NodeId, NodeId)>,
+        pending_key: Option<NodeId>,
+    },
+}
+
+impl ChildIds {
+    fn new(pending: &Pending, child_count: usize) -> Self {
+        match pending {
+            Pending::List | Pending::Tuple | Pending::Set | Pending::FrozenSet | Pending::NamedTuple { .. } => {
+                Self::Flat(Vec::with_capacity(child_count))
+            }
+            Pending::Dict | Pending::ClassType(_) => Self::Pairs {
+                pairs: Vec::with_capacity(child_count / 2),
+                pending_key: None,
+            },
+            Pending::ClassInstance { .. } => Self::ClassInstance {
+                class_type: None,
+                attrs: Vec::with_capacity(child_count.saturating_sub(1) / 2),
+                pending_key: None,
+            },
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, id: NodeId) {
+        match self {
+            Self::Flat(ids) => ids.push(id),
+            Self::Pairs { pairs, pending_key } => {
+                if let Some(key) = pending_key.take() {
+                    pairs.push((key, id));
+                } else {
+                    *pending_key = Some(id);
+                }
+            }
+            Self::ClassInstance {
+                class_type,
+                attrs,
+                pending_key,
+            } => {
+                if class_type.is_none() {
+                    *class_type = Some(id);
+                } else if let Some(key) = pending_key.take() {
+                    attrs.push((key, id));
+                } else {
+                    *pending_key = Some(id);
+                }
+            }
+        }
+    }
+
+    fn into_flat(self) -> Vec<NodeId> {
+        match self {
+            Self::Flat(ids) => ids,
+            Self::Pairs { .. } | Self::ClassInstance { .. } => unreachable!("expected flat child ids"),
+        }
+    }
+
+    fn into_pairs(self) -> Vec<(NodeId, NodeId)> {
+        match self {
+            Self::Pairs { pairs, pending_key } => {
+                debug_assert!(pending_key.is_none());
+                pairs
+            }
+            Self::Flat(_) | Self::ClassInstance { .. } => unreachable!("expected paired child ids"),
+        }
+    }
+
+    fn into_class_instance(self) -> (NodeId, Vec<(NodeId, NodeId)>) {
+        match self {
+            Self::ClassInstance {
+                class_type,
+                attrs,
+                pending_key,
+            } => {
+                debug_assert!(pending_key.is_none());
+                (class_type.expect("class instance missing class_type"), attrs)
+            }
+            Self::Flat(_) | Self::Pairs { .. } => unreachable!("expected class instance child ids"),
+        }
+    }
+}
+
 /// A container mid-encoding: its children are pushed one at a time on the
 /// explicit stack, then the node is built from their ids.
 struct Frame<'py> {
@@ -449,12 +580,12 @@ struct Frame<'py> {
     /// Children still to push, in order.
     children: IntoIter<Child<'py>>,
     /// Ids of the children pushed so far.
-    ids: Vec<NodeId>,
+    ids: ChildIds,
 }
 
 impl<'py> Frame<'py> {
     fn new(pending: Pending, key: Option<usize>, children: Vec<Child<'py>>) -> Self {
-        let ids = Vec::with_capacity(children.len());
+        let ids = ChildIds::new(&pending, children.len());
         Self {
             pending,
             key,
@@ -562,15 +693,6 @@ fn pairs<'py>(dict: &Bound<'py, PyDict>) -> Vec<Child<'py>> {
         .collect()
 }
 
-/// Regroups the ids of children pushed key, value, key, value, … into pairs.
-fn id_pairs(ids: &[NodeId]) -> Vec<(NodeId, NodeId)> {
-    ids.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[key, value]| (key, value))
-        .collect()
-}
-
 /// The full type name of a namedtuple (e.g. `os.stat_result`), dropping the
 /// module prefix for built-ins. A `MontyNamedTuple` decoded from the sandbox
 /// carries the name it arrived with, since its class is shared by every type.
@@ -597,5 +719,85 @@ fn callable_node(obj: &Bound<'_, PyAny>) -> MontyNode {
         name: get_name(obj),
         docstring: get_docstring(obj),
         is_async: obj.is_coroutine_function(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use monty_types::{ExcType, MontyType};
+
+    use super::*;
+
+    #[test]
+    fn py_to_monty_leaf_tuple_namedtuple_and_type_table_roundtrip() {
+        Python::initialize();
+        Python::attach(|py| {
+            let store = InstanceStore::new(py);
+
+            // Leaf fast path values must agree with `GraphEncoder` arena construction.
+            let locals = PyDict::new(py);
+            py.run(
+                c"class SubTuple(tuple):
+    pass
+vals = [
+    None,
+    True,
+    False,
+    42,
+    10**30,
+    3.25,
+    'hello',
+    b'bytes',
+    (1, 2, 3),
+    SubTuple((7, 8)),
+    NotImplemented,
+    [1, 'two', (3,)],
+    {'k1': 1, 'k2': (4, 5)},
+    {1, 2},
+    frozenset({3, 4}),
+]
+def sync_fn():
+    return 1
+async def async_fn():
+    return 2
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+
+            let vals = locals.get_item("vals").unwrap().unwrap();
+            let list = vals.cast::<PyList>().unwrap();
+            for item in list.iter() {
+                let fast = py_to_monty(&item, &store).unwrap();
+                let mut enc = GraphEncoder::new(py, &store);
+                let root = enc.push(&item).unwrap();
+                let via_graph = enc.finish_object(root);
+                assert_eq!(fast, via_graph);
+            }
+
+            let dict = list.get_item(12).unwrap();
+            let mut enc = GraphEncoder::new(py, &store);
+            let root = enc.push(&dict).unwrap();
+            assert_eq!(py_to_monty(&dict, &store).unwrap(), enc.finish_object(root));
+
+            // Coroutine function classification (cached `inspect.iscoroutinefunction`).
+            let sync_fn = locals.get_item("sync_fn").unwrap().unwrap();
+            let async_fn = locals.get_item("async_fn").unwrap().unwrap();
+            assert!(!sync_fn.is_coroutine_function());
+            assert!(async_fn.is_coroutine_function());
+
+            // O(1) type table lookup for built-in, stdlib exception, and PurePath subclass.
+            let int_ty = py.get_type::<PyInt>();
+            assert_eq!(py_type_object_to_monty(&int_ty).unwrap(), Some(MontyType::Int));
+            let val_err = py.get_type::<PyValueError>();
+            assert_eq!(
+                py_type_object_to_monty(&val_err).unwrap(),
+                Some(MontyType::Exception(ExcType::ValueError))
+            );
+            let posix_path = py.import("pathlib").unwrap().getattr("PosixPath").unwrap();
+            let posix_ty = posix_path.cast::<PyType>().unwrap();
+            assert_eq!(py_type_object_to_monty(posix_ty).unwrap(), Some(MontyType::Path));
+        });
     }
 }

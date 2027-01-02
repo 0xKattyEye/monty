@@ -88,10 +88,9 @@ pub fn exceeds_max_frame_len(msg: &impl Message) -> Option<u32> {
 /// *before* anything is written, keeping the stream in sync so the caller
 /// can degrade gracefully instead of desynchronizing the protocol.
 pub fn write_frame(writer: &mut impl Write, msg: &impl Message) -> Result<(), FrameError> {
-    let body = encode_to_capped_vec(msg)?;
-    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&body)?;
+    let mut buf = Vec::new();
+    encode_framed_into(msg, &mut buf)?;
+    writer.write_all(&buf)?;
     writer.flush()?;
     Ok(())
 }
@@ -104,17 +103,22 @@ pub fn write_frame(writer: &mut impl Write, msg: &impl Message) -> Result<(), Fr
 /// with no length prefix but still need the same oversize guard so the wire size
 /// cap is identical across transports.
 pub fn encode_to_capped_vec(msg: &impl Message) -> Result<Vec<u8>, FrameError> {
-    // Size before encoding to avoid building a giant Vec just to reject it.
+    // Size once before encoding to reject oversize payloads and allocate the exact buffer
+    // without traversing the message a second time inside `Message::encode_to_vec`.
     let encoded_len = msg.encoded_len();
-    u32::try_from(encoded_len)
+    let len = u32::try_from(encoded_len)
         .ok()
         .filter(|&len| len <= MAX_FRAME_LEN)
         .ok_or(FrameError::FrameTooLarge {
             len: u32::try_from(encoded_len).unwrap_or(u32::MAX),
             max: MAX_FRAME_LEN,
         })?;
-    // encode_to_vec cannot fail (Vec<u8> grows as needed)
-    Ok(msg.encode_to_vec())
+    let mut buf = Vec::with_capacity(encoded_len);
+    // encode_raw: infallible into a Vec (encode's only failure is a
+    // fixed-capacity buffer running out of space, which a Vec cannot)
+    msg.encode_raw(&mut buf);
+    debug_assert_eq!(buf.len(), len as usize);
+    Ok(buf)
 }
 
 /// Encodes `msg` as one length-prefixed frame — prefix and body in a single
@@ -253,4 +257,36 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<ReadO
         }
     }
     Ok(ReadOutcome::Filled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pb;
+
+    #[test]
+    fn single_pass_encode_and_write_frame_match_framed_layout() {
+        let event = pb::WorkerEvent {
+            total_execution_micros: 42,
+            kind: Some(pb::worker_event::Kind::Complete(pb::Complete::from(
+                monty_types::MontyObject::string("hello world".repeat(64)),
+            ))),
+            ..Default::default()
+        };
+
+        let body = encode_to_capped_vec(&event).unwrap();
+        let mut framed = Vec::new();
+        encode_framed_into(&event, &mut framed).unwrap();
+        assert_eq!(&framed[..4], &u32::try_from(body.len()).unwrap().to_le_bytes());
+        assert_eq!(&framed[4..], body.as_slice());
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &event).unwrap();
+        assert_eq!(wire, framed);
+
+        let mut reader = FrameReader::new(wire.as_slice());
+        let decoded: pb::WorkerEvent = reader.read().unwrap().unwrap();
+        assert_eq!(decoded, event);
+        assert!(reader.read::<pb::WorkerEvent>().unwrap().is_none());
+    }
 }

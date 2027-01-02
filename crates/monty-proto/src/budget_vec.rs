@@ -111,8 +111,13 @@ impl<T> BudgetVec<T> {
 impl BudgetVec<u8> {
     /// Replaces bytes from any `Buf` with one preflight and no temporary copy.
     pub(crate) fn try_replace(&mut self, mut source: impl Buf) -> Result<(), DecodeError> {
-        self.try_reserve_capacity(source.remaining())?;
-        self.0.clear();
+        let remaining = source.remaining();
+        if self.0.capacity() < remaining {
+            self.try_reserve_capacity(remaining)?;
+        }
+        if !self.0.is_empty() {
+            self.0.clear();
+        }
         while source.has_remaining() {
             let chunk = source.chunk();
             self.0.extend_from_slice(chunk);
@@ -203,5 +208,46 @@ impl<'a, T> IntoIterator for &'a mut BudgetVec<T> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use crate::{
+        budgeted_prost::encoding::{bytes, string},
+        decode_budget::with_decode_budget,
+    };
+
+    #[test]
+    fn string_merge_handles_empty_nonempty_and_invalid_utf8() {
+        #[derive(prost::Message)]
+        struct Sample {
+            #[prost(string, tag = "1")]
+            text: String,
+        }
+
+        // Fresh empty target decodes valid UTF-8 and rejects invalid UTF-8 cleanly.
+        let mut msg = Sample::default();
+        let mut valid = Vec::new();
+        let hello = "hello café".to_owned();
+        string::encode(1, &hello, &mut valid);
+        with_decode_budget(1024, || msg.merge(valid.as_slice())).unwrap();
+        assert_eq!(msg.text, "hello café");
+
+        // Merging into a non-empty string reuses its existing buffer.
+        let mut overwrite = Vec::new();
+        let replacement = "replacement".to_owned();
+        string::encode(1, &replacement, &mut overwrite);
+        with_decode_budget(1024, || msg.merge(overwrite.as_slice())).unwrap();
+        assert_eq!(msg.text, "replacement");
+
+        let mut invalid = Vec::new();
+        bytes::encode(1, &[0xffu8, 0xfe], &mut invalid);
+        let mut target = Sample::default();
+        let err = with_decode_budget(1024, || target.merge(invalid.as_slice())).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"));
+        assert!(target.text.is_empty());
     }
 }

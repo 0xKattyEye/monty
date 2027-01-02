@@ -117,7 +117,11 @@ pub mod encoding {
             buf: &mut impl Buf,
             ctx: DecodeContext,
         ) -> Result<(), DecodeError> {
-            let mut bytes = BudgetVec::from(mem::take(value).into_bytes());
+            let mut bytes = if value.is_empty() {
+                BudgetVec::new()
+            } else {
+                BudgetVec::from(mem::take(value).into_bytes())
+            };
             super::bytes::merge(wire_type, &mut bytes, buf, ctx)?;
             *value = String::from_utf8(bytes.into_inner())
                 .map_err(|_| error("invalid string value: data is not UTF-8 encoded"))?;
