@@ -12,7 +12,7 @@ fn source_length_accepts_u32_offsets() {
 fn source_length_rejects_overflow_without_allocating_source() {
     for byte_len in [u32::MAX as usize + 1, usize::MAX] {
         let error = check_source_length(byte_len, StringId::EMPTY).unwrap_err();
-        let ParseError::Syntax { msg, position } = error else {
+        let Some((msg, position)) = error.as_syntax() else {
             panic!("expected SyntaxError");
         };
         assert_eq!(msg, "source exceeds maximum length of 4294967295 bytes");

@@ -17,7 +17,8 @@ fn assert_depth_limit(code: &str, required_depth: u16) {
         result
     };
     parse(required_depth).expect("source should fit its depth budget");
-    let ParseError::Syntax { msg, .. } = parse(required_depth - 1).expect_err("expected a depth error") else {
+    let err = parse(required_depth - 1).expect_err("expected a depth error");
+    let Some((msg, _)) = err.as_syntax() else {
         panic!("expected SyntaxError");
     };
     assert_eq!(msg, "Source is too deeply nested");

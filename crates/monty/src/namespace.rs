@@ -11,6 +11,9 @@
 pub(crate) struct NamespaceId(u16);
 
 impl NamespaceId {
+    /// Placeholder slot stored in an unprepared [`crate::expressions::Identifier`].
+    pub const UNRESOLVED: Self = Self(0);
+
     /// Creates a `NamespaceId` from a `usize` slot index, returning `None` if
     /// the index doesn't fit in `u16`. Callers in the prepare phase wrap the
     /// `None` case in a `ParseError::Syntax` so user-input-driven overflows

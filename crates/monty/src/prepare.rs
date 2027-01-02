@@ -7,9 +7,12 @@ use crate::{
     args::{ArgExprs, CallArg, CallKwarg, Kwarg, Signature},
     builtins::Builtins,
     expressions::{
-        AssignTarget, Callable, CaptureSource, Comprehension, DictItem, Expr, ExprLoc, Identifier, ImportName,
-        MatchCase, NameScope, Node, Pattern, PreparedFunctionDef, PreparedGeneratorExpression, PreparedNode,
-        SequenceItem, UnpackTarget,
+        AssertNode, AssignTarget, AttrAssignNode, AttrOpAssignNode, CallExpr, Callable, CaptureSource, ChainAssignNode,
+        ChainCmpExpr, ClassDef, Comprehension, DictCompExpr, DictItem, Expr, ExprLoc, ForNode, Identifier, IfNode,
+        ImportFromNode, ImportName, MatchCase, MatchNode, NameScope, NamedExpr, Node, Pattern, PreparedFunctionDef,
+        PreparedGeneratorExpression, PreparedNode, RaiseNode, RawGeneratorExpr, RawLambda, SequenceItem,
+        SingleCompExpr, SubscriptAssignNode, SubscriptOpAssignNode, UnpackAssignNode, UnpackTarget, WhileNode,
+        WithNode,
     },
     fstring::{FStringPart, FormatSpec},
     intern::{CompileInterns, StringId},
@@ -126,22 +129,17 @@ pub(crate) fn prepare_snippet(
 fn has_star_import(nodes: &[ParseNode]) -> bool {
     nodes.iter().any(|node| match node {
         Node::ImportStar { .. } => true,
-        Node::For { body, or_else, .. } | Node::While { body, or_else, .. } | Node::If { body, or_else, .. } => {
-            has_star_import(body) || has_star_import(or_else)
+        Node::For(n) => has_star_import(&n.body) || has_star_import(&n.or_else),
+        Node::While(n) => has_star_import(&n.body) || has_star_import(&n.or_else),
+        Node::If(n) => has_star_import(&n.body) || has_star_import(&n.or_else),
+        Node::With(n) => has_star_import(&n.body),
+        Node::Try(try_block) => {
+            has_star_import(&try_block.body)
+                || try_block.handlers.iter().any(|handler| has_star_import(&handler.body))
+                || has_star_import(&try_block.or_else)
+                || has_star_import(&try_block.finally)
         }
-        Node::With { body, .. } => has_star_import(body),
-        Node::Try(Try {
-            body,
-            handlers,
-            or_else,
-            finally,
-        }) => {
-            has_star_import(body)
-                || handlers.iter().any(|handler| has_star_import(&handler.body))
-                || has_star_import(or_else)
-                || has_star_import(finally)
-        }
-        Node::Match { cases, .. } => cases.iter().any(|case| has_star_import(&case.body)),
+        Node::Match(m) => m.cases.iter().any(|case| has_star_import(&case.body)),
         _ => false,
     })
 }
@@ -725,19 +723,8 @@ impl<'i, 'g> Prepare<'i, 'g> {
                     Some(expr) => Some(self.prepare_expression(expr)?),
                     None => None,
                 })),
-                Node::Raise { exc, cause } => {
-                    let exc = exc.map(|expr| self.prepare_expression(expr)).transpose()?;
-                    let cause = cause.map(|expr| self.prepare_expression(expr)).transpose()?;
-                    new_nodes.push(Node::Raise { exc, cause });
-                }
-                Node::Assert { test, msg } => {
-                    let test = self.prepare_expression(test)?;
-                    let msg = match msg {
-                        Some(m) => Some(self.prepare_expression(m)?),
-                        None => None,
-                    };
-                    new_nodes.push(Node::Assert { test, msg });
-                }
+                Node::Raise(raise_node) => new_nodes.push(self.prepare_raise_node(*raise_node)?),
+                Node::Assert(assert_node) => new_nodes.push(self.prepare_assert_node(*assert_node)?),
                 Node::Assign { target, object } => {
                     let object = self.prepare_expression(object)?;
                     // Track that this name was assigned before we call get_id
@@ -745,23 +732,7 @@ impl<'i, 'g> Prepare<'i, 'g> {
                     let target = self.get_id(target)?;
                     new_nodes.push(Node::Assign { target, object });
                 }
-                Node::UnpackAssign {
-                    targets,
-                    targets_position,
-                    object,
-                } => {
-                    let object = self.prepare_expression(object)?;
-                    // Recursively resolve all targets (supports nested tuples)
-                    let targets = targets
-                        .into_iter()
-                        .map(|target| self.prepare_unpack_target(target))
-                        .collect::<Result<_, _>>()?;
-                    new_nodes.push(Node::UnpackAssign {
-                        targets,
-                        targets_position,
-                        object,
-                    });
-                }
+                Node::UnpackAssign(assign) => new_nodes.push(self.prepare_unpack_assign_node(*assign)?),
                 Node::OpAssign { target, op, value } => {
                     // Track that this name was assigned
                     self.names_assigned_in_order.insert(target.name_id);
@@ -769,167 +740,29 @@ impl<'i, 'g> Prepare<'i, 'g> {
                     let value = self.prepare_expression(value)?;
                     new_nodes.push(Node::OpAssign { target, op, value });
                 }
-                Node::SubscriptOpAssign {
-                    target,
-                    index,
-                    op,
-                    value,
-                    target_position,
-                } => {
-                    let target = self.prepare_expression(target)?;
-                    let index = self.prepare_expression(index)?;
-                    let value = self.prepare_expression(value)?;
-                    new_nodes.push(Node::SubscriptOpAssign {
-                        target,
-                        index,
-                        op,
-                        value,
-                        target_position,
-                    });
+                Node::SubscriptOpAssign(assign) => {
+                    new_nodes.push(self.prepare_subscript_op_assign_node(*assign)?);
                 }
-                Node::SubscriptAssign {
-                    target,
-                    index,
-                    value,
-                    target_position,
-                } => {
-                    // SubscriptAssign doesn't assign to the target itself, just modifies it
-                    let target = self.prepare_expression(target)?;
-                    let index = self.prepare_expression(index)?;
-                    let value = self.prepare_expression(value)?;
-                    new_nodes.push(Node::SubscriptAssign {
-                        target,
-                        index,
-                        value,
-                        target_position,
-                    });
+                Node::SubscriptAssign(assign) => {
+                    new_nodes.push(self.prepare_subscript_assign_node(*assign)?);
                 }
-                Node::AttrOpAssign {
-                    object,
-                    attr,
-                    op,
-                    value,
-                    target_position,
-                } => {
-                    let object = self.prepare_expression(object)?;
-                    let value = self.prepare_expression(value)?;
-                    new_nodes.push(Node::AttrOpAssign {
-                        object,
-                        attr,
-                        op,
-                        value,
-                        target_position,
-                    });
-                }
-                Node::AttrAssign {
-                    object,
-                    attr,
-                    target_position,
-                    value,
-                } => {
-                    // AttrAssign doesn't assign to the object itself, just modifies its attribute
-                    let object = self.prepare_expression(object)?;
-                    let value = self.prepare_expression(value)?;
-                    new_nodes.push(Node::AttrAssign {
-                        object,
-                        attr,
-                        target_position,
-                        value,
-                    });
-                }
-                Node::ChainAssign { targets, object } => {
-                    // Prepare the single shared right-hand side, then prepare each
-                    // target in left-to-right order so name-assignment tracking matches
-                    // the source order (`a = b = 1` assigns `a` then `b`).
-                    let object = self.prepare_expression(object)?;
-                    let targets = targets
-                        .into_iter()
-                        .map(|t| self.prepare_assign_target(t))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    new_nodes.push(Node::ChainAssign { targets, object });
-                }
-                Node::Delete(targets) => {
-                    let targets = targets
-                        .into_iter()
-                        .map(|target| self.prepare_unpack_target(target))
-                        .collect::<Result<_, _>>()?;
-                    new_nodes.push(Node::Delete(targets));
-                }
-                Node::For {
-                    target,
-                    iter,
-                    body,
-                    or_else,
-                } => {
-                    // Prepare target with normal scoping (not comprehension isolation)
-                    let target = self.prepare_unpack_target(target)?;
-                    new_nodes.push(Node::For {
-                        target,
-                        iter: self.prepare_expression(iter)?,
-                        body: self.prepare_nodes(body)?,
-                        or_else: self.prepare_nodes(or_else)?,
-                    });
-                }
+                Node::AttrOpAssign(assign) => new_nodes.push(self.prepare_attr_op_assign_node(*assign)?),
+                Node::AttrAssign(assign) => new_nodes.push(self.prepare_attr_assign_node(*assign)?),
+                Node::ChainAssign(assign) => new_nodes.push(self.prepare_chain_assign_node(*assign)?),
+                Node::Delete(targets) => new_nodes.push(self.prepare_delete_node(targets)?),
+                Node::For(for_node) => new_nodes.push(self.prepare_for_node(*for_node)?),
                 Node::Break { position } => {
                     new_nodes.push(Node::Break { position });
                 }
                 Node::Continue { position } => {
                     new_nodes.push(Node::Continue { position });
                 }
-                Node::While { test, body, or_else } => {
-                    new_nodes.push(Node::While {
-                        test: self.prepare_expression(test)?,
-                        body: self.prepare_nodes(body)?,
-                        or_else: self.prepare_nodes(or_else)?,
-                    });
+                Node::While(while_node) => new_nodes.push(self.prepare_while_node(*while_node)?),
+                Node::If(if_node) => new_nodes.push(self.prepare_if_node(*if_node)?),
+                Node::FunctionDef { def, decorators } => {
+                    new_nodes.push(self.prepare_function_stmt(*def, decorators)?);
                 }
-                Node::If { test, body, or_else } => {
-                    let test = self.prepare_expression(test)?;
-                    let body = self.prepare_nodes(body)?;
-                    let or_else = self.prepare_nodes(or_else)?;
-                    new_nodes.push(Node::If { test, body, or_else });
-                }
-                Node::FunctionDef {
-                    def:
-                        RawFunctionDef {
-                            name,
-                            signature,
-                            body,
-                            is_async,
-                            is_generator,
-                            annotate,
-                            is_annotate,
-                            qualname_prefix,
-                            doc,
-                        },
-                    decorators,
-                } => {
-                    // Decorators evaluate in the enclosing scope, not the function
-                    // body, and before the name binds — so `@f def f()` sees the
-                    // previous `f`, as in CPython.
-                    let decorators = decorators
-                        .into_iter()
-                        .map(|d| self.prepare_expression(d))
-                        .collect::<Result<Vec<_>, ParseError>>()?;
-                    let mut func =
-                        self.prepare_function_def(name, &signature, body, is_async, annotate, is_annotate)?;
-                    func.is_generator = is_generator;
-                    func.qualname_prefix = qualname_prefix;
-                    func.doc = doc;
-                    new_nodes.push(Node::FunctionDef { def: func, decorators });
-                }
-                Node::ClassDef {
-                    name,
-                    bases,
-                    keywords,
-                    body,
-                    decorators,
-                    position,
-                    ..
-                } => {
-                    let prepared = self.prepare_class_def(name, bases, keywords, body, decorators, position)?;
-                    new_nodes.push(prepared);
-                }
+                Node::ClassDef(class_def) => new_nodes.push(self.prepare_class_stmt(*class_def)?),
                 Node::Global { names, position } => {
                     // At module level, `global` is a no-op since all variables are already global.
                     // In functions, the global declarations are already collected in the first pass
@@ -990,110 +823,11 @@ impl<'i, 'g> Prepare<'i, 'g> {
                     }
                     // Nonlocal statements don't produce any runtime nodes
                 }
-                Node::Try(Try {
-                    body,
-                    handlers,
-                    or_else,
-                    finally,
-                }) => {
-                    let body = self.prepare_nodes(body)?;
-                    let handlers = handlers
-                        .into_iter()
-                        .map(|h| self.prepare_except_handler(h))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let or_else = self.prepare_nodes(or_else)?;
-                    let finally = self.prepare_nodes(finally)?;
-                    new_nodes.push(Node::Try(Try {
-                        body,
-                        handlers,
-                        or_else,
-                        finally,
-                    }));
-                }
-                Node::Match {
-                    subject,
-                    cases,
-                    position,
-                } => {
-                    let subject = self.prepare_expression(subject)?;
-                    let cases = cases
-                        .into_iter()
-                        .map(|case| self.prepare_match_case(case))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    new_nodes.push(Node::Match {
-                        subject,
-                        cases,
-                        position,
-                    });
-                }
-                Node::With {
-                    context,
-                    target,
-                    body,
-                    position,
-                } => {
-                    let context = self.prepare_expression(context)?;
-                    let target = match target {
-                        Some(t) => Some(self.prepare_unpack_target(t)?),
-                        None => None,
-                    };
-                    let body = self.prepare_nodes(body)?;
-                    new_nodes.push(Node::With {
-                        context,
-                        target,
-                        body,
-                        position,
-                    });
-                }
-                Node::Import { names, lazy } => {
-                    let resolved_names = names
-                        .into_iter()
-                        .map(|import_name| -> Result<_, ParseError> {
-                            // Note: import bindings are intentionally NOT recorded in
-                            // `names_assigned_in_order`. CPython treats `import X [as Y]`
-                            // as a soft binding: a later `global X` in the same scope is
-                            // accepted without a "name 'X' is assigned to before global
-                            // declaration" SyntaxError, even though every other binding
-                            // form (plain assign, `def`, `class`, `for`, `with`, `except as`,
-                            // walrus) triggers that diagnostic. See issue #423.
-                            let resolved_binding = self.get_id(import_name.binding)?;
-                            Ok(ImportName {
-                                module_name: import_name.module_name,
-                                submodules: import_name.submodules,
-                                binds_top_level: import_name.binds_top_level,
-                                binding: resolved_binding,
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
-                    new_nodes.push(Node::Import {
-                        names: resolved_names,
-                        lazy,
-                    });
-                }
-                Node::ImportFrom {
-                    module_name,
-                    submodules,
-                    names,
-                    lazy,
-                    position,
-                } => {
-                    let resolved_names = names
-                        .into_iter()
-                        .map(|(import_name, binding)| -> Result<_, ParseError> {
-                            // See `Node::Import` for why import bindings skip
-                            // `names_assigned_in_order` — same CPython compatibility quirk.
-                            let resolved_binding = self.get_id(binding)?;
-                            Ok((import_name, resolved_binding))
-                        })
-                        .collect::<Result<_, _>>()?;
-                    new_nodes.push(Node::ImportFrom {
-                        module_name,
-                        submodules,
-                        names: resolved_names,
-                        lazy,
-                        position,
-                    });
-                }
+                Node::Try(try_block) => new_nodes.push(self.prepare_try_stmt(*try_block)?),
+                Node::Match(match_node) => new_nodes.push(self.prepare_match_node(*match_node)?),
+                Node::With(with_node) => new_nodes.push(self.prepare_with_node(*with_node)?),
+                Node::Import { names, lazy } => new_nodes.push(self.prepare_import_node(names, lazy)?),
+                Node::ImportFrom(import_from) => new_nodes.push(self.prepare_import_from_node(*import_from)?),
                 // Binds names unknown until runtime, so it never reaches the slot
                 // resolution that function and class bodies depend on.
                 Node::ImportStar {
@@ -1118,6 +852,289 @@ impl<'i, 'g> Prepare<'i, 'g> {
             }
         }
         Ok(new_nodes)
+    }
+
+    #[inline(never)]
+    fn prepare_function_stmt(
+        &mut self,
+        def: RawFunctionDef,
+        decorators: Vec<ExprLoc>,
+    ) -> Result<PreparedNode, ParseError> {
+        let RawFunctionDef {
+            name,
+            signature,
+            body,
+            is_async,
+            is_generator,
+            annotate,
+            is_annotate,
+            qualname_prefix,
+            doc,
+        } = def;
+        // Decorators evaluate in the enclosing scope, not the function
+        // body, and before the name binds — so `@f def f()` sees the
+        // previous `f`, as in CPython.
+        let decorators = decorators
+            .into_iter()
+            .map(|d| self.prepare_expression(d))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        let mut func = self.prepare_function_def(name, &signature, body, is_async, annotate, is_annotate)?;
+        func.is_generator = is_generator;
+        func.qualname_prefix = qualname_prefix;
+        func.doc = doc;
+        Ok(Node::FunctionDef {
+            def: Box::new(func),
+            decorators,
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_class_stmt(&mut self, class_def: ClassDef<RawFunctionDef>) -> Result<PreparedNode, ParseError> {
+        let ClassDef {
+            name,
+            bases,
+            keywords,
+            body,
+            decorators,
+            position,
+        } = class_def;
+        self.prepare_class_def(name, bases, keywords, body, decorators, position)
+    }
+
+    #[inline(never)]
+    fn prepare_try_stmt(&mut self, try_block: Try<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let Try {
+            body,
+            handlers,
+            or_else,
+            finally,
+        } = try_block;
+        let body = self.prepare_nodes(body)?;
+        let handlers = handlers
+            .into_iter()
+            .map(|h| self.prepare_except_handler(h))
+            .collect::<Result<Vec<_>, _>>()?;
+        let or_else = self.prepare_nodes(or_else)?;
+        let finally = self.prepare_nodes(finally)?;
+        Ok(Node::Try(Box::new(Try {
+            body,
+            handlers,
+            or_else,
+            finally,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_raise_node(&mut self, raise_node: RaiseNode) -> Result<PreparedNode, ParseError> {
+        let exc = raise_node.exc.map(|expr| self.prepare_expression(expr)).transpose()?;
+        let cause = raise_node.cause.map(|expr| self.prepare_expression(expr)).transpose()?;
+        Ok(Node::Raise(Box::new(RaiseNode { exc, cause })))
+    }
+
+    #[inline(never)]
+    fn prepare_assert_node(&mut self, assert_node: AssertNode) -> Result<PreparedNode, ParseError> {
+        let test = self.prepare_expression(assert_node.test)?;
+        let msg = match assert_node.msg {
+            Some(m) => Some(self.prepare_expression(m)?),
+            None => None,
+        };
+        Ok(Node::Assert(Box::new(AssertNode { test, msg })))
+    }
+
+    #[inline(never)]
+    fn prepare_unpack_assign_node(&mut self, assign: UnpackAssignNode) -> Result<PreparedNode, ParseError> {
+        let object = self.prepare_expression(assign.object)?;
+        let targets = assign
+            .targets
+            .into_iter()
+            .map(|target| self.prepare_unpack_target(target))
+            .collect::<Result<_, _>>()?;
+        Ok(Node::UnpackAssign(Box::new(UnpackAssignNode {
+            targets,
+            targets_position: assign.targets_position,
+            object,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_subscript_op_assign_node(&mut self, assign: SubscriptOpAssignNode) -> Result<PreparedNode, ParseError> {
+        let target = self.prepare_expression(assign.target)?;
+        let index = self.prepare_expression(assign.index)?;
+        let value = self.prepare_expression(assign.value)?;
+        Ok(Node::SubscriptOpAssign(Box::new(SubscriptOpAssignNode {
+            target,
+            index,
+            op: assign.op,
+            value,
+            target_position: assign.target_position,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_subscript_assign_node(&mut self, assign: SubscriptAssignNode) -> Result<PreparedNode, ParseError> {
+        let target = self.prepare_expression(assign.target)?;
+        let index = self.prepare_expression(assign.index)?;
+        let value = self.prepare_expression(assign.value)?;
+        Ok(Node::SubscriptAssign(Box::new(SubscriptAssignNode {
+            target,
+            index,
+            value,
+            target_position: assign.target_position,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_attr_op_assign_node(&mut self, assign: AttrOpAssignNode) -> Result<PreparedNode, ParseError> {
+        let object = self.prepare_expression(assign.object)?;
+        let value = self.prepare_expression(assign.value)?;
+        Ok(Node::AttrOpAssign(Box::new(AttrOpAssignNode {
+            object,
+            attr: assign.attr,
+            op: assign.op,
+            value,
+            target_position: assign.target_position,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_attr_assign_node(&mut self, assign: AttrAssignNode) -> Result<PreparedNode, ParseError> {
+        let object = self.prepare_expression(assign.object)?;
+        let value = self.prepare_expression(assign.value)?;
+        Ok(Node::AttrAssign(Box::new(AttrAssignNode {
+            object,
+            attr: assign.attr,
+            target_position: assign.target_position,
+            value,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_chain_assign_node(&mut self, assign: ChainAssignNode) -> Result<PreparedNode, ParseError> {
+        let object = self.prepare_expression(assign.object)?;
+        let targets = assign
+            .targets
+            .into_iter()
+            .map(|t| self.prepare_assign_target(t))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Node::ChainAssign(Box::new(ChainAssignNode { targets, object })))
+    }
+
+    #[inline(never)]
+    fn prepare_delete_node(&mut self, targets: Vec<UnpackTarget>) -> Result<PreparedNode, ParseError> {
+        let targets = targets
+            .into_iter()
+            .map(|target| self.prepare_unpack_target(target))
+            .collect::<Result<_, _>>()?;
+        Ok(Node::Delete(targets))
+    }
+
+    #[inline(never)]
+    fn prepare_for_node(&mut self, for_node: ForNode<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let target = self.prepare_unpack_target(for_node.target)?;
+        let iter = self.prepare_expression(for_node.iter)?;
+        let body = self.prepare_nodes(for_node.body)?;
+        let or_else = self.prepare_nodes(for_node.or_else)?;
+        Ok(Node::For(Box::new(ForNode {
+            target,
+            iter,
+            body,
+            or_else,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_while_node(&mut self, while_node: WhileNode<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let test = self.prepare_expression(while_node.test)?;
+        let body = self.prepare_nodes(while_node.body)?;
+        let or_else = self.prepare_nodes(while_node.or_else)?;
+        Ok(Node::While(Box::new(WhileNode { test, body, or_else })))
+    }
+
+    #[inline(never)]
+    fn prepare_if_node(&mut self, if_node: IfNode<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let test = self.prepare_expression(if_node.test)?;
+        let body = self.prepare_nodes(if_node.body)?;
+        let or_else = self.prepare_nodes(if_node.or_else)?;
+        Ok(Node::If(Box::new(IfNode { test, body, or_else })))
+    }
+
+    #[inline(never)]
+    fn prepare_match_node(&mut self, match_node: MatchNode<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let subject = self.prepare_expression(match_node.subject)?;
+        let cases = match_node
+            .cases
+            .into_iter()
+            .map(|case| self.prepare_match_case(case))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Node::Match(Box::new(MatchNode {
+            subject,
+            cases,
+            position: match_node.position,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_with_node(&mut self, with_node: WithNode<ParseNode>) -> Result<PreparedNode, ParseError> {
+        let context = self.prepare_expression(with_node.context)?;
+        let target = match with_node.target {
+            Some(t) => Some(self.prepare_unpack_target(t)?),
+            None => None,
+        };
+        let body = self.prepare_nodes(with_node.body)?;
+        Ok(Node::With(Box::new(WithNode {
+            context,
+            target,
+            body,
+            position: with_node.position,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_import_node(&mut self, names: Vec<ImportName>, lazy: bool) -> Result<PreparedNode, ParseError> {
+        let resolved_names = names
+            .into_iter()
+            .map(|import_name| -> Result<_, ParseError> {
+                // Note: import bindings are intentionally NOT recorded in
+                // `names_assigned_in_order`. CPython treats `import X [as Y]`
+                // as a soft binding: a later `global X` in the same scope is
+                // accepted without a "name 'X' is assigned to before global
+                // declaration" SyntaxError, even though every other binding
+                // form (plain assign, `def`, `class`, `for`, `with`, `except as`,
+                // walrus) triggers that diagnostic. See issue #423.
+                let resolved_binding = self.get_id(import_name.binding)?;
+                Ok(ImportName {
+                    module_name: import_name.module_name,
+                    submodules: import_name.submodules,
+                    binds_top_level: import_name.binds_top_level,
+                    binding: resolved_binding,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Node::Import {
+            names: resolved_names,
+            lazy,
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_import_from_node(&mut self, import_from: ImportFromNode) -> Result<PreparedNode, ParseError> {
+        let resolved_names = import_from
+            .names
+            .into_iter()
+            .map(|(import_name, binding)| -> Result<_, ParseError> {
+                // See `Node::Import` for why import bindings skip
+                // `names_assigned_in_order` — same CPython compatibility quirk.
+                let resolved_binding = self.get_id(binding)?;
+                Ok((import_name, resolved_binding))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Node::ImportFrom(Box::new(ImportFromNode {
+            module_name: import_from.module_name,
+            submodules: import_from.submodules,
+            names: resolved_names,
+            lazy: import_from.lazy,
+            position: import_from.position,
+        })))
     }
 
     /// Prepares an exception handler by resolving names in the exception type and body.
@@ -1170,178 +1187,230 @@ impl<'i, 'g> Prepare<'i, 'g> {
                 op,
                 right: Box::new(self.prepare_expression(*right)?),
             },
-            Expr::ChainCmp { left, comparisons } => Expr::ChainCmp {
-                left: Box::new(self.prepare_expression(*left)?),
-                comparisons: comparisons
-                    .into_iter()
-                    .map(|(op, expr)| Ok((op, self.prepare_expression(expr)?)))
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            Expr::Call { callable, mut args } => {
-                // Prepare the arguments
-                args.prepare_args(|expr| self.prepare_expression(expr))?;
-                // For Name callables, resolve the identifier in the namespace
-                // Don't error here if undefined - let runtime raise NameError with proper traceback
-                let callable = match callable {
-                    Callable::Name(ident) => match self.resolve_name_or_builtin(ident)? {
-                        Expr::Builtin(b) => Callable::Builtin(b),
-                        Expr::Name(resolved) => Callable::Name(resolved),
-                        _ => unreachable!("resolve_name_or_builtin returns Name or Builtin"),
-                    },
-                    other @ Callable::Builtin(_) => other,
-                };
-                Expr::Call { callable, args }
-            }
-            Expr::AttrCall { object, attr, mut args } => {
-                // Prepare the object expression (supports chained access like a.b.c.method())
-                let object = Box::new(self.prepare_expression(*object)?);
-                args.prepare_args(|expr| self.prepare_expression(expr))?;
-                Expr::AttrCall { object, attr, args }
-            }
-            Expr::IndirectCall { callable, mut args } => {
-                // Prepare the callable expression (e.g., lambda or any expression returning a callable)
-                let callable = Box::new(self.prepare_expression(*callable)?);
-                args.prepare_args(|expr| self.prepare_expression(expr))?;
-                Expr::IndirectCall { callable, args }
-            }
+            Expr::ChainCmp(cmp) => self.prepare_chain_cmp(*cmp)?,
+            Expr::Call(call) => self.prepare_call(*call)?,
+            Expr::AttrCall { object, attr, args } => self.prepare_attr_call(*object, attr, *args)?,
+            Expr::IndirectCall { callable, args } => self.prepare_indirect_call(*callable, *args)?,
             Expr::AttrGet { object, attr } => {
                 // Prepare the object expression (supports chained access like a.b.c)
                 let object = Box::new(self.prepare_expression(*object)?);
                 Expr::AttrGet { object, attr }
             }
-            Expr::List(elements) => {
-                let items = elements
-                    .into_iter()
-                    .map(|item| self.prepare_sequence_item(item))
-                    .collect::<Result<_, ParseError>>()?;
-                Expr::List(items)
-            }
-            Expr::Tuple(elements) => {
-                let items = elements
-                    .into_iter()
-                    .map(|item| self.prepare_sequence_item(item))
-                    .collect::<Result<_, ParseError>>()?;
-                Expr::Tuple(items)
-            }
+            Expr::List(elements) => self.prepare_sequence_list(elements)?,
+            Expr::Tuple(elements) => self.prepare_sequence_tuple(elements)?,
             Expr::Subscript { object, index } => Expr::Subscript {
                 object: Box::new(self.prepare_expression(*object)?),
                 index: Box::new(self.prepare_expression(*index)?),
             },
-            Expr::Dict(dict_items) => {
-                let prepared = dict_items
-                    .into_iter()
-                    .map(|item| match item {
-                        DictItem::Pair(k, v) => {
-                            Ok(DictItem::Pair(self.prepare_expression(k)?, self.prepare_expression(v)?))
-                        }
-                        DictItem::Unpack(e) => Ok(DictItem::Unpack(self.prepare_expression(e)?)),
-                    })
-                    .collect::<Result<_, ParseError>>()?;
-                Expr::Dict(prepared)
-            }
-            Expr::Set(elements) => {
-                let items = elements
-                    .into_iter()
-                    .map(|item| self.prepare_sequence_item(item))
-                    .collect::<Result<_, ParseError>>()?;
-                Expr::Set(items)
-            }
+            Expr::Dict(dict_items) => self.prepare_dict(dict_items)?,
+            Expr::Set(elements) => self.prepare_set(elements)?,
             Expr::Not(operand) => Expr::Not(Box::new(self.prepare_expression(*operand)?)),
             Expr::UnaryMinus(operand) => Expr::UnaryMinus(Box::new(self.prepare_expression(*operand)?)),
             Expr::UnaryPlus(operand) => Expr::UnaryPlus(Box::new(self.prepare_expression(*operand)?)),
             Expr::UnaryInvert(operand) => Expr::UnaryInvert(Box::new(self.prepare_expression(*operand)?)),
-            Expr::FString(parts) => {
-                let prepared_parts = parts
-                    .into_iter()
-                    .map(|part| self.prepare_fstring_part(part))
-                    .collect::<Result<Vec<_>, ParseError>>()?;
-                Expr::FString(prepared_parts)
-            }
-            Expr::IfElse { test, body, orelse } => Expr::IfElse {
-                test: Box::new(self.prepare_expression(*test)?),
-                body: Box::new(self.prepare_expression(*body)?),
-                orelse: Box::new(self.prepare_expression(*orelse)?),
-            },
-            Expr::ListComp { elt, generators, .. } => {
-                let prepared = self.prepare_comprehension(generators, Some(*elt), None)?;
-                Expr::ListComp {
-                    elt: Box::new(prepared.elt.expect("list comp must have elt")),
-                    generators: prepared.generators,
-                    captured_slots: prepared.captured_slots,
-                }
-            }
-            Expr::SetComp { elt, generators, .. } => {
-                let prepared = self.prepare_comprehension(generators, Some(*elt), None)?;
-                Expr::SetComp {
-                    elt: Box::new(prepared.elt.expect("set comp must have elt")),
-                    generators: prepared.generators,
-                    captured_slots: prepared.captured_slots,
-                }
-            }
-            Expr::DictComp {
-                key, value, generators, ..
-            } => {
-                let prepared = self.prepare_comprehension(generators, None, Some((*key, *value)))?;
-                let (key, value) = prepared.key_value.expect("dict comp must have key/value");
-                Expr::DictComp {
-                    key: Box::new(key),
-                    value: Box::new(value),
-                    generators: prepared.generators,
-                    captured_slots: prepared.captured_slots,
-                }
-            }
-            Expr::GeneratorRaw {
-                name_id,
-                qualname_prefix,
-                elt,
-                generators,
-            } => {
-                return self.prepare_generator_expression(name_id, qualname_prefix, *elt, generators, position);
-            }
+            Expr::FString(parts) => self.prepare_fstring(parts)?,
+            Expr::IfElse { test, body, orelse } => self.prepare_if_else(*test, *body, *orelse)?,
+            Expr::ListComp(comp) => self.prepare_list_comp(*comp)?,
+            Expr::SetComp(comp) => self.prepare_set_comp(*comp)?,
+            Expr::DictComp(comp) => self.prepare_dict_comp(*comp)?,
+            Expr::GeneratorRaw(gen_expr) => return self.prepare_generator_raw(*gen_expr, position),
             Expr::Generator(_) => unreachable!("prepared generator before scope preparation"),
-            Expr::LambdaRaw {
-                name_id,
-                qualname_prefix,
-                signature,
-                body,
-                is_generator,
-            } => {
-                // Convert the raw lambda into a prepared lambda expression
-                let mut prepared = self.prepare_lambda(name_id, &signature, &body, position)?;
-                if let Expr::Lambda { func_def } = &mut prepared.expr {
-                    func_def.is_generator = is_generator;
-                    func_def.qualname_prefix = qualname_prefix;
-                }
-                return Ok(prepared);
-            }
+            Expr::LambdaRaw(lambda) => return self.prepare_lambda_raw(&lambda, position),
             Expr::Lambda { .. } => {
                 // Lambda should only be created during prepare, never during parsing
                 unreachable!("Expr::Lambda should not exist before prepare phase")
             }
-            Expr::Slice { lower, upper, step } => Expr::Slice {
-                lower: lower.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
-                upper: upper.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
-                step: step.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
-            },
-            Expr::Named { target, value } => {
-                let value = Box::new(self.prepare_expression(*value)?);
-                // Register the target as assigned in this scope
-                self.names_assigned_in_order.insert(target.name_id);
-                // Walrus binds in the enclosing scope (PEP 572), NOT in the
-                // comprehension's scratch region. Resolve through the
-                // assignment-target path which bypasses `comp_name_scopes`.
-                let resolved_target = self.get_id_for_store_target(target)?;
-                Expr::Named {
-                    target: resolved_target,
-                    value,
-                }
-            }
+            Expr::Slice { lower, upper, step } => self.prepare_slice(lower, upper, step)?,
+            Expr::Named(named) => self.prepare_named(*named)?,
             Expr::Await(value) => Expr::Await(Box::new(self.prepare_expression(*value)?)),
             Expr::Yield(value) => Expr::Yield(Box::new(self.prepare_expression(*value)?)),
             Expr::YieldFrom(value) => Expr::YieldFrom(Box::new(self.prepare_expression(*value)?)),
         };
 
         Ok(ExprLoc { position, expr })
+    }
+
+    #[inline(never)]
+    fn prepare_if_else(&mut self, test: ExprLoc, body: ExprLoc, orelse: ExprLoc) -> Result<Expr, ParseError> {
+        Ok(Expr::IfElse {
+            test: Box::new(self.prepare_expression(test)?),
+            body: Box::new(self.prepare_expression(body)?),
+            orelse: Box::new(self.prepare_expression(orelse)?),
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_generator_raw(
+        &mut self,
+        gen_expr: RawGeneratorExpr,
+        position: CodeRange,
+    ) -> Result<ExprLoc, ParseError> {
+        self.prepare_generator_expression(
+            gen_expr.name_id,
+            gen_expr.qualname_prefix,
+            *gen_expr.elt,
+            gen_expr.generators,
+            position,
+        )
+    }
+
+    #[inline(never)]
+    fn prepare_lambda_raw(&mut self, lambda: &RawLambda, position: CodeRange) -> Result<ExprLoc, ParseError> {
+        let mut prepared = self.prepare_lambda(lambda.name_id, &lambda.signature, &lambda.body, position)?;
+        if let Expr::Lambda { func_def } = &mut prepared.expr {
+            func_def.is_generator = lambda.is_generator;
+            func_def.qualname_prefix = lambda.qualname_prefix;
+        }
+        Ok(prepared)
+    }
+
+    #[inline(never)]
+    fn prepare_chain_cmp(&mut self, cmp: ChainCmpExpr) -> Result<Expr, ParseError> {
+        let left = Box::new(self.prepare_expression(*cmp.left)?);
+        let comparisons = cmp
+            .comparisons
+            .into_iter()
+            .map(|(op, expr)| Ok((op, self.prepare_expression(expr)?)))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        Ok(Expr::ChainCmp(Box::new(ChainCmpExpr { left, comparisons })))
+    }
+
+    #[inline(never)]
+    fn prepare_call(&mut self, call: CallExpr) -> Result<Expr, ParseError> {
+        let CallExpr { callable, mut args } = call;
+        args.prepare_args(|expr| self.prepare_expression(expr))?;
+        let callable = match callable {
+            Callable::Name(ident) => match self.resolve_name_or_builtin(ident)? {
+                Expr::Builtin(b) => Callable::Builtin(b),
+                Expr::Name(resolved) => Callable::Name(resolved),
+                _ => unreachable!("resolve_name_or_builtin returns Name or Builtin"),
+            },
+            other @ Callable::Builtin(_) => other,
+        };
+        Ok(Expr::Call(Box::new(CallExpr { callable, args })))
+    }
+
+    #[inline(never)]
+    fn prepare_attr_call(&mut self, object: ExprLoc, attr: StringId, mut args: ArgExprs) -> Result<Expr, ParseError> {
+        let object = Box::new(self.prepare_expression(object)?);
+        args.prepare_args(|expr| self.prepare_expression(expr))?;
+        Ok(Expr::AttrCall {
+            object,
+            attr,
+            args: Box::new(args),
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_indirect_call(&mut self, callable: ExprLoc, mut args: ArgExprs) -> Result<Expr, ParseError> {
+        let callable = Box::new(self.prepare_expression(callable)?);
+        args.prepare_args(|expr| self.prepare_expression(expr))?;
+        Ok(Expr::IndirectCall {
+            callable,
+            args: Box::new(args),
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_sequence_list(&mut self, elements: Vec<SequenceItem>) -> Result<Expr, ParseError> {
+        let items = elements
+            .into_iter()
+            .map(|item| self.prepare_sequence_item(item))
+            .collect::<Result<_, ParseError>>()?;
+        Ok(Expr::List(items))
+    }
+
+    #[inline(never)]
+    fn prepare_sequence_tuple(&mut self, elements: Vec<SequenceItem>) -> Result<Expr, ParseError> {
+        let items = elements
+            .into_iter()
+            .map(|item| self.prepare_sequence_item(item))
+            .collect::<Result<_, ParseError>>()?;
+        Ok(Expr::Tuple(items))
+    }
+
+    #[inline(never)]
+    fn prepare_dict(&mut self, dict_items: Vec<DictItem>) -> Result<Expr, ParseError> {
+        let prepared = dict_items
+            .into_iter()
+            .map(|item| match item {
+                DictItem::Pair(k, v) => Ok(DictItem::Pair(self.prepare_expression(k)?, self.prepare_expression(v)?)),
+                DictItem::Unpack(e) => Ok(DictItem::Unpack(self.prepare_expression(e)?)),
+            })
+            .collect::<Result<_, ParseError>>()?;
+        Ok(Expr::Dict(prepared))
+    }
+
+    #[inline(never)]
+    fn prepare_set(&mut self, elements: Vec<SequenceItem>) -> Result<Expr, ParseError> {
+        let items = elements
+            .into_iter()
+            .map(|item| self.prepare_sequence_item(item))
+            .collect::<Result<_, ParseError>>()?;
+        Ok(Expr::Set(items))
+    }
+
+    #[inline(never)]
+    fn prepare_fstring(&mut self, parts: Vec<FStringPart>) -> Result<Expr, ParseError> {
+        let prepared_parts = parts
+            .into_iter()
+            .map(|part| self.prepare_fstring_part(part))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        Ok(Expr::FString(prepared_parts))
+    }
+
+    #[inline(never)]
+    fn prepare_list_comp(&mut self, comp: SingleCompExpr) -> Result<Expr, ParseError> {
+        let prepared = self.prepare_comprehension(comp.generators, Some(*comp.elt), None)?;
+        Ok(Expr::ListComp(Box::new(SingleCompExpr {
+            elt: Box::new(prepared.elt.expect("list comp must have elt")),
+            generators: prepared.generators,
+            captured_slots: prepared.captured_slots,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_set_comp(&mut self, comp: SingleCompExpr) -> Result<Expr, ParseError> {
+        let prepared = self.prepare_comprehension(comp.generators, Some(*comp.elt), None)?;
+        Ok(Expr::SetComp(Box::new(SingleCompExpr {
+            elt: Box::new(prepared.elt.expect("set comp must have elt")),
+            generators: prepared.generators,
+            captured_slots: prepared.captured_slots,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_dict_comp(&mut self, comp: DictCompExpr) -> Result<Expr, ParseError> {
+        let prepared = self.prepare_comprehension(comp.generators, None, Some((*comp.key, *comp.value)))?;
+        let (key, value) = prepared.key_value.expect("dict comp must have key/value");
+        Ok(Expr::DictComp(Box::new(DictCompExpr {
+            key: Box::new(key),
+            value: Box::new(value),
+            generators: prepared.generators,
+            captured_slots: prepared.captured_slots,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_slice(
+        &mut self,
+        lower: Option<Box<ExprLoc>>,
+        upper: Option<Box<ExprLoc>>,
+        step: Option<Box<ExprLoc>>,
+    ) -> Result<Expr, ParseError> {
+        Ok(Expr::Slice {
+            lower: lower.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
+            upper: upper.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
+            step: step.map(|e| self.prepare_expression(*e)).transpose()?.map(Box::new),
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_named(&mut self, named: NamedExpr) -> Result<Expr, ParseError> {
+        let value = Box::new(self.prepare_expression(*named.value)?);
+        self.names_assigned_in_order.insert(named.target.name_id);
+        let target = self.get_id_for_store_target(named.target)?;
+        Ok(Expr::Named(Box::new(NamedExpr { target, value })))
     }
 
     /// Resolves a name to either `Expr::Builtin` or `Expr::Name` with scope-aware builtin detection.
@@ -2339,14 +2408,14 @@ impl<'i, 'g> Prepare<'i, 'g> {
             doc: None,
         };
 
-        Ok(Node::ClassDef {
+        Ok(Node::ClassDef(Box::new(ClassDef {
             name,
             bases,
             keywords,
             body: body_def,
             decorators,
             position,
-        })
+        })))
     }
 
     /// Prepares a lambda expression, converting it into a prepared function definition.
@@ -2542,6 +2611,9 @@ impl<'i, 'g> Prepare<'i, 'g> {
     /// are installed by `prepare_unpack_target_for_comprehension` and never come
     /// through here.
     fn get_id_for_store_target(&mut self, ident: Identifier) -> Result<Identifier, ParseError> {
+        if self.comp_name_scopes.is_empty() {
+            return self.get_id(ident);
+        }
         let saved_scopes = mem::take(&mut self.comp_name_scopes);
         let result = self.get_id(ident);
         self.comp_name_scopes = saved_scopes;
@@ -2916,150 +2988,127 @@ fn collect_scope_info_from_node(
             // Scan value expression for walrus operators
             collect_assigned_names_from_expr(object, assigned_names, interner);
         }
-        Node::UnpackAssign { targets, object, .. } => {
+        Node::UnpackAssign(assign) => {
             // Recursively collect all names from nested unpack targets
-            for target in targets {
+            for target in &assign.targets {
                 collect_names_from_unpack_target(target, assigned_names, interner);
             }
             // Scan value expression for walrus operators
-            collect_assigned_names_from_expr(object, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.object, assigned_names, interner);
         }
         Node::OpAssign { target, value, .. } => {
             assigned_names.insert(target.name_id);
             // Scan value expression for walrus operators
             collect_assigned_names_from_expr(value, assigned_names, interner);
         }
-        Node::SubscriptOpAssign {
-            target, index, value, ..
-        } => {
-            collect_assigned_names_from_expr(target, assigned_names, interner);
-            collect_assigned_names_from_expr(index, assigned_names, interner);
-            collect_assigned_names_from_expr(value, assigned_names, interner);
+        Node::SubscriptOpAssign(assign) => {
+            collect_assigned_names_from_expr(&assign.target, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.index, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.value, assigned_names, interner);
         }
-        Node::SubscriptAssign {
-            target, index, value, ..
-        } => {
+        Node::SubscriptAssign(assign) => {
             // Subscript assignment doesn't create a new name, it modifies existing container
             // But scan expressions for walrus operators
-            collect_assigned_names_from_expr(target, assigned_names, interner);
-            collect_assigned_names_from_expr(index, assigned_names, interner);
-            collect_assigned_names_from_expr(value, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.target, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.index, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.value, assigned_names, interner);
         }
-        Node::AttrOpAssign { object, value, .. } => {
-            collect_assigned_names_from_expr(object, assigned_names, interner);
-            collect_assigned_names_from_expr(value, assigned_names, interner);
+        Node::AttrOpAssign(assign) => {
+            collect_assigned_names_from_expr(&assign.object, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.value, assigned_names, interner);
         }
-        Node::AttrAssign { object, value, .. } => {
+        Node::AttrAssign(assign) => {
             // Attribute assignment doesn't create a new name, it modifies existing object
             // But scan expressions for walrus operators
-            collect_assigned_names_from_expr(object, assigned_names, interner);
-            collect_assigned_names_from_expr(value, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.object, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.value, assigned_names, interner);
         }
         Node::Delete(targets) => {
             for target in targets {
                 collect_names_from_unpack_target(target, assigned_names, interner);
             }
         }
-        Node::ChainAssign { targets, object } => {
+        Node::ChainAssign(assign) => {
             // Each target sees the same shared RHS; treat it like each per-target
             // assignment would be treated individually.
-            for target in targets {
+            for target in &assign.targets {
                 collect_assigned_names_from_assign_target(target, assigned_names, interner);
             }
-            collect_assigned_names_from_expr(object, assigned_names, interner);
+            collect_assigned_names_from_expr(&assign.object, assigned_names, interner);
         }
-        Node::For {
-            target,
-            iter,
-            body,
-            or_else,
-        } => {
+        Node::For(for_node) => {
             // For loop target is assigned - collect all names from the target
-            collect_names_from_unpack_target(target, assigned_names, interner);
+            collect_names_from_unpack_target(&for_node.target, assigned_names, interner);
             // Scan iter expression for walrus operators
-            collect_assigned_names_from_expr(iter, assigned_names, interner);
+            collect_assigned_names_from_expr(&for_node.iter, assigned_names, interner);
             // Recurse into body and else
-            for n in body {
+            for n in &for_node.body {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
-            for n in or_else {
+            for n in &for_node.or_else {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
         }
-        Node::While { test, body, or_else } => {
+        Node::While(while_node) => {
             // Scan test expression for walrus operators
-            collect_assigned_names_from_expr(test, assigned_names, interner);
+            collect_assigned_names_from_expr(&while_node.test, assigned_names, interner);
             // Recurse into body and else blocks
-            for n in body {
+            for n in &while_node.body {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
-            for n in or_else {
+            for n in &while_node.or_else {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
         }
-        Node::If { test, body, or_else } => {
+        Node::If(if_node) => {
             // Scan test expression for walrus operators
-            collect_assigned_names_from_expr(test, assigned_names, interner);
+            collect_assigned_names_from_expr(&if_node.test, assigned_names, interner);
             // Recurse into branches
-            for n in body {
+            for n in &if_node.body {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
-            for n in or_else {
+            for n in &if_node.or_else {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
         }
-        Node::FunctionDef {
-            def: RawFunctionDef { name, signature, .. },
-            decorators,
-        } => {
+        Node::FunctionDef { def, decorators } => {
             // Function definition creates a local binding for the function name
             // But we don't recurse into the function body - that's a separate scope
-            assigned_names.insert(name.name_id);
+            assigned_names.insert(def.name.name_id);
             // Decorators evaluate in *this* scope, so a walrus in one binds here.
             for decorator in decorators {
                 collect_assigned_names_from_expr(decorator, assigned_names, interner);
             }
             // Defaults also evaluate in this scope, unlike the function body.
-            for default in signature.default_exprs() {
+            for default in def.signature.default_exprs() {
                 collect_assigned_names_from_expr(default, assigned_names, interner);
             }
         }
-        Node::ClassDef {
-            name,
-            bases,
-            keywords,
-            decorators,
-            ..
-        } => {
+        Node::ClassDef(class_def) => {
             // A class definition binds the class name in this scope, just like a `def`.
             // The class body is a separate scope (handled by the cell-var pass).
-            assigned_names.insert(name.name_id);
-            for base in bases {
+            assigned_names.insert(class_def.name.name_id);
+            for base in &class_def.bases {
                 match base {
                     SequenceItem::Value(e) | SequenceItem::Unpack(e) => {
                         collect_assigned_names_from_expr(e, assigned_names, interner);
                     }
                 }
             }
-            for kw in keywords {
+            for kw in &class_def.keywords {
                 collect_assigned_names_from_expr(&kw.value, assigned_names, interner);
             }
             // Decorators evaluate in *this* scope, so a walrus in one binds here.
-            for decorator in decorators {
+            for decorator in &class_def.decorators {
                 collect_assigned_names_from_expr(decorator, assigned_names, interner);
             }
         }
-        Node::Try(Try {
-            body,
-            handlers,
-            or_else,
-            finally,
-        }) => {
+        Node::Try(try_block) => {
             // Recurse into all blocks
-            for n in body {
+            for n in &try_block.body {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
-            for handler in handlers {
+            for handler in &try_block.handlers {
                 // Exception variable name is assigned
                 if let Some(ref name) = handler.name {
                     assigned_names.insert(name.name_id);
@@ -3068,16 +3117,16 @@ fn collect_scope_info_from_node(
                     collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
                 }
             }
-            for n in or_else {
+            for n in &try_block.or_else {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
-            for n in finally {
+            for n in &try_block.finally {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
         }
-        Node::Match { subject, cases, .. } => {
-            collect_assigned_names_from_expr(subject, assigned_names, interner);
-            for case in cases {
+        Node::Match(match_node) => {
+            collect_assigned_names_from_expr(&match_node.subject, assigned_names, interner);
+            for case in &match_node.cases {
                 collect_pattern_captures(&case.pattern, assigned_names);
                 for_each_pattern_expr(&case.pattern, &mut |expr| {
                     collect_assigned_names_from_expr(expr, assigned_names, interner);
@@ -3090,16 +3139,14 @@ fn collect_scope_info_from_node(
                 }
             }
         }
-        Node::With {
-            context, target, body, ..
-        } => {
+        Node::With(with_node) => {
             // The `as TARGET` binds names like a for-loop target does.
-            if let Some(t) = target {
+            if let Some(t) = &with_node.target {
                 collect_names_from_unpack_target(t, assigned_names, interner);
             }
             // Scan the context expression for walrus operators.
-            collect_assigned_names_from_expr(context, assigned_names, interner);
-            for n in body {
+            collect_assigned_names_from_expr(&with_node.context, assigned_names, interner);
+            for n in &with_node.body {
                 collect_scope_info_from_node(n, global_names, nonlocal_names, assigned_names, interner);
             }
         }
@@ -3112,8 +3159,8 @@ fn collect_scope_info_from_node(
             }
         }
         // ImportFrom creates bindings for each imported name (or alias)
-        Node::ImportFrom { names, .. } => {
-            for (_import_name, binding) in names {
+        Node::ImportFrom(import_from) => {
+            for (_import_name, binding) in &import_from.names {
                 assigned_names.insert(binding.name_id);
             }
         }
@@ -3121,14 +3168,14 @@ fn collect_scope_info_from_node(
         Node::Expr(expr) | Node::Return(Some(expr)) => {
             collect_assigned_names_from_expr(expr, assigned_names, interner);
         }
-        Node::Raise { exc, cause } => {
-            for expr in exc.iter().chain(cause) {
+        Node::Raise(raise_node) => {
+            for expr in raise_node.exc.iter().chain(&raise_node.cause) {
                 collect_assigned_names_from_expr(expr, assigned_names, interner);
             }
         }
-        Node::Assert { test, msg } => {
-            collect_assigned_names_from_expr(test, assigned_names, interner);
-            if let Some(m) = msg {
+        Node::Assert(assert_node) => {
+            collect_assigned_names_from_expr(&assert_node.test, assigned_names, interner);
+            if let Some(m) = &assert_node.msg {
                 collect_assigned_names_from_expr(m, assigned_names, interner);
             }
         }
@@ -3153,11 +3200,11 @@ fn collect_assigned_names_from_expr(
     interner: &CompileInterns<'_>,
 ) {
     match &expr.expr {
-        Expr::Named { target, value } => {
+        Expr::Named(named) => {
             // The target of a walrus operator is assigned in this scope
-            assigned_names.insert(target.name_id);
+            assigned_names.insert(named.target.name_id);
             // Also scan the value expression
-            collect_assigned_names_from_expr(value, assigned_names, interner);
+            collect_assigned_names_from_expr(&named.value, assigned_names, interner);
         }
         // Recurse into sub-expressions
         Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
@@ -3183,9 +3230,9 @@ fn collect_assigned_names_from_expr(
             collect_assigned_names_from_expr(left, assigned_names, interner);
             collect_assigned_names_from_expr(right, assigned_names, interner);
         }
-        Expr::ChainCmp { left, comparisons } => {
-            collect_assigned_names_from_expr(left, assigned_names, interner);
-            for (_, expr) in comparisons {
+        Expr::ChainCmp(cmp) => {
+            collect_assigned_names_from_expr(&cmp.left, assigned_names, interner);
+            for (_, expr) in &cmp.comparisons {
                 collect_assigned_names_from_expr(expr, assigned_names, interner);
             }
         }
@@ -3202,8 +3249,8 @@ fn collect_assigned_names_from_expr(
             collect_assigned_names_from_expr(object, assigned_names, interner);
             collect_assigned_names_from_expr(index, assigned_names, interner);
         }
-        Expr::Call { args, .. } => {
-            collect_assigned_names_from_args(args, assigned_names, interner);
+        Expr::Call(call) => {
+            collect_assigned_names_from_args(&call.args, assigned_names, interner);
         }
         Expr::AttrCall { object, args, .. } => {
             collect_assigned_names_from_expr(object, assigned_names, interner);
@@ -3221,18 +3268,17 @@ fn collect_assigned_names_from_expr(
             collect_assigned_names_from_expr(body, assigned_names, interner);
             collect_assigned_names_from_expr(orelse, assigned_names, interner);
         }
-        Expr::ListComp { elt, generators, .. }
-        | Expr::SetComp { elt, generators, .. }
-        | Expr::GeneratorRaw { elt, generators, .. } => {
-            collect_comprehension_walrus(elt, generators, assigned_names, interner);
+        Expr::ListComp(comp) | Expr::SetComp(comp) => {
+            collect_comprehension_walrus(&comp.elt, &comp.generators, assigned_names, interner);
+        }
+        Expr::GeneratorRaw(gen_expr) => {
+            collect_comprehension_walrus(&gen_expr.elt, &gen_expr.generators, assigned_names, interner);
         }
         Expr::Generator(_) => unreachable!("prepared generator during scope analysis"),
-        Expr::DictComp {
-            key, value, generators, ..
-        } => {
-            collect_assigned_names_from_expr(key, assigned_names, interner);
-            collect_assigned_names_from_expr(value, assigned_names, interner);
-            for generator in generators {
+        Expr::DictComp(comp) => {
+            collect_assigned_names_from_expr(&comp.key, assigned_names, interner);
+            collect_assigned_names_from_expr(&comp.value, assigned_names, interner);
+            for generator in &comp.generators {
                 collect_assigned_names_from_expr(&generator.iter, assigned_names, interner);
                 for cond in &generator.ifs {
                     collect_assigned_names_from_expr(cond, assigned_names, interner);
@@ -3252,7 +3298,7 @@ fn collect_assigned_names_from_expr(
             }
         }
         // Lambda bodies have their own scope - walrus inside them doesn't affect us
-        Expr::LambdaRaw { .. } | Expr::Lambda { .. } => {}
+        Expr::LambdaRaw(_) | Expr::Lambda { .. } => {}
         // Leaf expressions don't contain walrus operators
         Expr::Literal(_) | Expr::Builtin(_) | Expr::Name(_) => {}
     }
@@ -3381,95 +3427,80 @@ fn collect_cell_vars_from_node(
     interner: &CompileInterns<'_>,
 ) {
     match node {
-        // A class body's `__annotate__` captures nothing (see `Prepare::is_annotate`).
-        Node::FunctionDef {
-            def: RawFunctionDef { is_annotate: true, .. },
-            ..
-        } => {}
-        Node::FunctionDef {
-            def: RawFunctionDef { signature, body, .. },
-            decorators,
-        } => {
-            collect_cell_vars_from_function(signature, body, our_locals, cell_vars, interner);
+        Node::FunctionDef { def, decorators } => {
+            // A class body's `__annotate__` captures nothing (see `Prepare::is_annotate`).
+            if !def.is_annotate {
+                collect_cell_vars_from_function(&def.signature, &def.body, our_locals, cell_vars, interner);
+            }
             // A nested scope inside a decorator expression (a lambda in decorator
             // position, or one passed to a factory) can capture our locals too.
             for decorator in decorators {
                 collect_cell_vars_from_expr(decorator, our_locals, cell_vars, interner);
             }
         }
-        Node::ClassDef {
-            bases,
-            keywords,
-            body,
-            decorators,
-            ..
-        } => {
-            for base in bases {
+        Node::ClassDef(class_def) => {
+            for base in &class_def.bases {
                 match base {
                     SequenceItem::Value(e) | SequenceItem::Unpack(e) => {
                         collect_cell_vars_from_expr(e, our_locals, cell_vars, interner);
                     }
                 }
             }
-            for kw in keywords {
+            for kw in &class_def.keywords {
                 collect_cell_vars_from_expr(&kw.value, our_locals, cell_vars, interner);
             }
             // The class body is a nested scope of *this* scope, like a `def`: any
             // of our locals referenced from the class-var values or (transitively)
             // the method bodies becomes a cell var. `collect_cell_vars_from_function`
             // recurses into the nested method bodies for us.
-            collect_cell_vars_from_function(&body.signature, &body.body, our_locals, cell_vars, interner);
+            collect_cell_vars_from_function(
+                &class_def.body.signature,
+                &class_def.body.body,
+                our_locals,
+                cell_vars,
+                interner,
+            );
             // A nested scope inside a decorator expression (a lambda in decorator
             // position, or one passed to a factory) can capture our locals too.
-            for decorator in decorators {
+            for decorator in &class_def.decorators {
                 collect_cell_vars_from_expr(decorator, our_locals, cell_vars, interner);
             }
         }
         // Recurse into control flow structures
-        Node::For {
-            target,
-            iter,
-            body,
-            or_else,
-        } => {
+        Node::For(for_node) => {
             // Attribute/subscript targets embed expressions that may hold lambdas.
-            collect_cell_vars_from_unpack_target(target, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(iter, our_locals, cell_vars, interner);
-            for n in body {
+            collect_cell_vars_from_unpack_target(&for_node.target, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&for_node.iter, our_locals, cell_vars, interner);
+            for n in &for_node.body {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
-            for n in or_else {
-                collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
-            }
-        }
-        Node::While { test, body, or_else } => {
-            collect_cell_vars_from_expr(test, our_locals, cell_vars, interner);
-            for n in body {
-                collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
-            }
-            for n in or_else {
+            for n in &for_node.or_else {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
         }
-        Node::If { test, body, or_else } => {
-            collect_cell_vars_from_expr(test, our_locals, cell_vars, interner);
-            for n in body {
+        Node::While(while_node) => {
+            collect_cell_vars_from_expr(&while_node.test, our_locals, cell_vars, interner);
+            for n in &while_node.body {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
-            for n in or_else {
+            for n in &while_node.or_else {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
         }
-        Node::Try(Try {
-            body,
-            handlers,
-            or_else,
-            finally,
-        }) => {
-            for n in body {
+        Node::If(if_node) => {
+            collect_cell_vars_from_expr(&if_node.test, our_locals, cell_vars, interner);
+            for n in &if_node.body {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
-            for handler in handlers {
+            for n in &if_node.or_else {
+                collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
+            }
+        }
+        Node::Try(try_block) => {
+            for n in &try_block.body {
+                collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
+            }
+            for handler in &try_block.handlers {
                 if let Some(exc_type) = &handler.exc_type {
                     collect_cell_vars_from_expr(exc_type, our_locals, cell_vars, interner);
                 }
@@ -3477,16 +3508,16 @@ fn collect_cell_vars_from_node(
                     collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
                 }
             }
-            for n in or_else {
+            for n in &try_block.or_else {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
-            for n in finally {
+            for n in &try_block.finally {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
         }
-        Node::Match { subject, cases, .. } => {
-            collect_cell_vars_from_expr(subject, our_locals, cell_vars, interner);
-            for case in cases {
+        Node::Match(match_node) => {
+            collect_cell_vars_from_expr(&match_node.subject, our_locals, cell_vars, interner);
+            for case in &match_node.cases {
                 for_each_pattern_expr(&case.pattern, &mut |expr| {
                     collect_cell_vars_from_expr(expr, our_locals, cell_vars, interner);
                 });
@@ -3498,14 +3529,12 @@ fn collect_cell_vars_from_node(
                 }
             }
         }
-        Node::With {
-            context, target, body, ..
-        } => {
-            collect_cell_vars_from_expr(context, our_locals, cell_vars, interner);
-            if let Some(target) = target {
+        Node::With(with_node) => {
+            collect_cell_vars_from_expr(&with_node.context, our_locals, cell_vars, interner);
+            if let Some(target) = &with_node.target {
                 collect_cell_vars_from_unpack_target(target, our_locals, cell_vars, interner);
             }
-            for n in body {
+            for n in &with_node.body {
                 collect_cell_vars_from_node(n, our_locals, cell_vars, interner);
             }
         }
@@ -3513,56 +3542,52 @@ fn collect_cell_vars_from_node(
         Node::Expr(expr) | Node::Return(Some(expr)) => {
             collect_cell_vars_from_expr(expr, our_locals, cell_vars, interner);
         }
-        Node::Raise { exc, cause } => {
-            for expr in exc.iter().chain(cause) {
+        Node::Raise(raise_node) => {
+            for expr in raise_node.exc.iter().chain(&raise_node.cause) {
                 collect_cell_vars_from_expr(expr, our_locals, cell_vars, interner);
             }
         }
-        Node::Assert { test, msg } => {
-            collect_cell_vars_from_expr(test, our_locals, cell_vars, interner);
-            if let Some(msg) = msg {
+        Node::Assert(assert_node) => {
+            collect_cell_vars_from_expr(&assert_node.test, our_locals, cell_vars, interner);
+            if let Some(msg) = &assert_node.msg {
                 collect_cell_vars_from_expr(msg, our_locals, cell_vars, interner);
             }
         }
         Node::Assign { object, .. } => {
             collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
         }
-        Node::UnpackAssign { targets, object, .. } => {
-            for target in targets {
+        Node::UnpackAssign(assign) => {
+            for target in &assign.targets {
                 collect_cell_vars_from_unpack_target(target, our_locals, cell_vars, interner);
             }
-            collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.object, our_locals, cell_vars, interner);
         }
         Node::OpAssign { value, .. } => {
             collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
         }
-        Node::SubscriptOpAssign {
-            target, index, value, ..
-        } => {
-            collect_cell_vars_from_expr(target, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(index, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
+        Node::SubscriptOpAssign(assign) => {
+            collect_cell_vars_from_expr(&assign.target, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.index, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.value, our_locals, cell_vars, interner);
         }
-        Node::SubscriptAssign {
-            target, index, value, ..
-        } => {
-            collect_cell_vars_from_expr(target, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(index, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
+        Node::SubscriptAssign(assign) => {
+            collect_cell_vars_from_expr(&assign.target, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.index, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.value, our_locals, cell_vars, interner);
         }
-        Node::AttrOpAssign { object, value, .. } => {
-            collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
+        Node::AttrOpAssign(assign) => {
+            collect_cell_vars_from_expr(&assign.object, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.value, our_locals, cell_vars, interner);
         }
-        Node::AttrAssign { object, value, .. } => {
-            collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
+        Node::AttrAssign(assign) => {
+            collect_cell_vars_from_expr(&assign.object, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.value, our_locals, cell_vars, interner);
         }
-        Node::ChainAssign { targets, object } => {
-            for target in targets {
+        Node::ChainAssign(assign) => {
+            for target in &assign.targets {
                 collect_cell_vars_from_assign_target(target, our_locals, cell_vars, interner);
             }
-            collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&assign.object, our_locals, cell_vars, interner);
         }
         Node::Delete(targets) => {
             for target in targets {
@@ -3580,7 +3605,7 @@ fn collect_cell_vars_from_node(
         | Node::Global { .. }
         | Node::Nonlocal { .. }
         | Node::Import { .. }
-        | Node::ImportFrom { .. }
+        | Node::ImportFrom(_)
         | Node::ImportStar { .. } => {}
     }
 }
@@ -3710,7 +3735,9 @@ fn collect_cell_vars_from_expr(
 ) {
     use crate::expressions::Expr;
     match &expr.expr {
-        Expr::LambdaRaw { signature, body, .. } => {
+        Expr::LambdaRaw(lambda) => {
+            let signature = &lambda.signature;
+            let body = &lambda.body;
             // This lambda's *default* expressions are evaluated in OUR scope at
             // definition time, not inside the lambda — so any name they
             // reference that is one of our locals is captured by us, regardless
@@ -3779,9 +3806,9 @@ fn collect_cell_vars_from_expr(
             collect_cell_vars_from_expr(left, our_locals, cell_vars, interner);
             collect_cell_vars_from_expr(right, our_locals, cell_vars, interner);
         }
-        Expr::ChainCmp { left, comparisons } => {
-            collect_cell_vars_from_expr(left, our_locals, cell_vars, interner);
-            for (_, expr) in comparisons {
+        Expr::ChainCmp(cmp) => {
+            collect_cell_vars_from_expr(&cmp.left, our_locals, cell_vars, interner);
+            for (_, expr) in &cmp.comparisons {
                 collect_cell_vars_from_expr(expr, our_locals, cell_vars, interner);
             }
         }
@@ -3792,8 +3819,8 @@ fn collect_cell_vars_from_expr(
             collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
             collect_cell_vars_from_expr(index, our_locals, cell_vars, interner);
         }
-        Expr::Call { args, .. } => {
-            collect_cell_vars_from_args(args, our_locals, cell_vars, interner);
+        Expr::Call(call) => {
+            collect_cell_vars_from_args(&call.args, our_locals, cell_vars, interner);
         }
         Expr::AttrCall { object, args, .. } => {
             collect_cell_vars_from_expr(object, our_locals, cell_vars, interner);
@@ -3811,32 +3838,36 @@ fn collect_cell_vars_from_expr(
             collect_cell_vars_from_expr(body, our_locals, cell_vars, interner);
             collect_cell_vars_from_expr(orelse, our_locals, cell_vars, interner);
         }
-        Expr::ListComp { elt, generators, .. } | Expr::SetComp { elt, generators, .. } => {
-            collect_cell_vars_from_expr(elt, our_locals, cell_vars, interner);
-            for generator in generators {
+        Expr::ListComp(comp) | Expr::SetComp(comp) => {
+            collect_cell_vars_from_expr(&comp.elt, our_locals, cell_vars, interner);
+            for generator in &comp.generators {
                 collect_cell_vars_from_expr(&generator.iter, our_locals, cell_vars, interner);
                 for cond in &generator.ifs {
                     collect_cell_vars_from_expr(cond, our_locals, cell_vars, interner);
                 }
             }
         }
-        Expr::DictComp {
-            key, value, generators, ..
-        } => {
-            collect_cell_vars_from_expr(key, our_locals, cell_vars, interner);
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
-            for generator in generators {
+        Expr::DictComp(comp) => {
+            collect_cell_vars_from_expr(&comp.key, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&comp.value, our_locals, cell_vars, interner);
+            for generator in &comp.generators {
                 collect_cell_vars_from_expr(&generator.iter, our_locals, cell_vars, interner);
                 for cond in &generator.ifs {
                     collect_cell_vars_from_expr(cond, our_locals, cell_vars, interner);
                 }
             }
         }
-        Expr::GeneratorRaw { elt, generators, .. } => {
-            collect_cell_vars_from_expr(&generators[0].iter, our_locals, cell_vars, interner);
+        Expr::GeneratorRaw(gen_expr) => {
+            collect_cell_vars_from_expr(&gen_expr.generators[0].iter, our_locals, cell_vars, interner);
             let mut captures = AHashSet::new();
-            collect_referenced_names_from_comp_body(generators, Some(elt), None, &mut captures, interner);
-            collect_comprehension_walrus(elt, generators, &mut captures, interner);
+            collect_referenced_names_from_comp_body(
+                &gen_expr.generators,
+                Some(&gen_expr.elt),
+                None,
+                &mut captures,
+                interner,
+            );
+            collect_comprehension_walrus(&gen_expr.elt, &gen_expr.generators, &mut captures, interner);
             cell_vars.extend(captures.into_iter().filter(|name| our_locals.contains(name)));
         }
         Expr::Generator(_) => unreachable!("prepared generator during cell analysis"),
@@ -3847,9 +3878,9 @@ fn collect_cell_vars_from_expr(
                 }
             }
         }
-        Expr::Named { value, .. } => {
+        Expr::Named(named) => {
             // Only scan the value expression for cell vars
-            collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
+            collect_cell_vars_from_expr(&named.value, our_locals, cell_vars, interner);
         }
         Expr::Await(value) | Expr::Yield(value) | Expr::YieldFrom(value) => {
             collect_cell_vars_from_expr(value, our_locals, cell_vars, interner);
@@ -3940,154 +3971,131 @@ fn collect_referenced_names_from_node(
         Node::Expr(expr) | Node::Return(Some(expr)) => {
             collect_referenced_names_from_expr(expr, referenced, interner);
         }
-        Node::Raise { exc, cause } => {
-            for expr in exc.iter().chain(cause) {
+        Node::Raise(raise_node) => {
+            for expr in raise_node.exc.iter().chain(&raise_node.cause) {
                 collect_referenced_names_from_expr(expr, referenced, interner);
             }
         }
         Node::Return(None) => {}
-        Node::Assert { test, msg } => {
-            collect_referenced_names_from_expr(test, referenced, interner);
-            if let Some(m) = msg {
+        Node::Assert(assert_node) => {
+            collect_referenced_names_from_expr(&assert_node.test, referenced, interner);
+            if let Some(m) = &assert_node.msg {
                 collect_referenced_names_from_expr(m, referenced, interner);
             }
         }
         Node::Assign { object, .. } => {
             collect_referenced_names_from_expr(object, referenced, interner);
         }
-        Node::UnpackAssign { targets, object, .. } => {
-            for target in targets {
+        Node::UnpackAssign(assign) => {
+            for target in &assign.targets {
                 collect_referenced_names_from_unpack_target(target, referenced, interner);
             }
-            collect_referenced_names_from_expr(object, referenced, interner);
+            collect_referenced_names_from_expr(&assign.object, referenced, interner);
         }
         Node::OpAssign { target, value, .. } => {
             // OpAssign reads the target before writing
             referenced.insert(target.name_id);
             collect_referenced_names_from_expr(value, referenced, interner);
         }
-        Node::SubscriptOpAssign {
-            target, index, value, ..
-        } => {
-            collect_referenced_names_from_expr(target, referenced, interner);
-            collect_referenced_names_from_expr(index, referenced, interner);
-            collect_referenced_names_from_expr(value, referenced, interner);
+        Node::SubscriptOpAssign(assign) => {
+            collect_referenced_names_from_expr(&assign.target, referenced, interner);
+            collect_referenced_names_from_expr(&assign.index, referenced, interner);
+            collect_referenced_names_from_expr(&assign.value, referenced, interner);
         }
-        Node::SubscriptAssign {
-            target, index, value, ..
-        } => {
-            collect_referenced_names_from_expr(target, referenced, interner);
-            collect_referenced_names_from_expr(index, referenced, interner);
-            collect_referenced_names_from_expr(value, referenced, interner);
+        Node::SubscriptAssign(assign) => {
+            collect_referenced_names_from_expr(&assign.target, referenced, interner);
+            collect_referenced_names_from_expr(&assign.index, referenced, interner);
+            collect_referenced_names_from_expr(&assign.value, referenced, interner);
         }
-        Node::AttrOpAssign { object, value, .. } => {
-            collect_referenced_names_from_expr(object, referenced, interner);
-            collect_referenced_names_from_expr(value, referenced, interner);
+        Node::AttrOpAssign(assign) => {
+            collect_referenced_names_from_expr(&assign.object, referenced, interner);
+            collect_referenced_names_from_expr(&assign.value, referenced, interner);
         }
-        Node::AttrAssign { object, value, .. } => {
-            collect_referenced_names_from_expr(object, referenced, interner);
-            collect_referenced_names_from_expr(value, referenced, interner);
+        Node::AttrAssign(assign) => {
+            collect_referenced_names_from_expr(&assign.object, referenced, interner);
+            collect_referenced_names_from_expr(&assign.value, referenced, interner);
         }
-        Node::ChainAssign { targets, object } => {
-            for target in targets {
+        Node::ChainAssign(assign) => {
+            for target in &assign.targets {
                 collect_referenced_names_from_assign_target(target, referenced, interner);
             }
-            collect_referenced_names_from_expr(object, referenced, interner);
+            collect_referenced_names_from_expr(&assign.object, referenced, interner);
         }
         Node::Delete(targets) => {
             for target in targets {
                 collect_referenced_names_from_unpack_target(target, referenced, interner);
             }
         }
-        Node::For {
-            target,
-            iter,
-            body,
-            or_else,
-        } => {
-            collect_referenced_names_from_unpack_target(target, referenced, interner);
-            collect_referenced_names_from_expr(iter, referenced, interner);
-            for n in body {
+        Node::For(for_node) => {
+            collect_referenced_names_from_unpack_target(&for_node.target, referenced, interner);
+            collect_referenced_names_from_expr(&for_node.iter, referenced, interner);
+            for n in &for_node.body {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
-            for n in or_else {
+            for n in &for_node.or_else {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
         }
-        Node::While { test, body, or_else } => {
-            collect_referenced_names_from_expr(test, referenced, interner);
-            for n in body {
+        Node::While(while_node) => {
+            collect_referenced_names_from_expr(&while_node.test, referenced, interner);
+            for n in &while_node.body {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
-            for n in or_else {
-                collect_referenced_names_from_node(n, referenced, interner);
-            }
-        }
-        Node::If { test, body, or_else } => {
-            collect_referenced_names_from_expr(test, referenced, interner);
-            for n in body {
-                collect_referenced_names_from_node(n, referenced, interner);
-            }
-            for n in or_else {
+            for n in &while_node.or_else {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
         }
-        // A class body's `__annotate__` references nothing from enclosing scopes.
-        Node::FunctionDef {
-            def: RawFunctionDef { is_annotate: true, .. },
-            ..
-        } => {}
-        Node::FunctionDef {
-            def: RawFunctionDef { signature, body, .. },
-            decorators,
-        } => {
+        Node::If(if_node) => {
+            collect_referenced_names_from_expr(&if_node.test, referenced, interner);
+            for n in &if_node.body {
+                collect_referenced_names_from_node(n, referenced, interner);
+            }
+            for n in &if_node.or_else {
+                collect_referenced_names_from_node(n, referenced, interner);
+            }
+        }
+        Node::FunctionDef { def, decorators } => {
+            // A class body's `__annotate__` references nothing from enclosing scopes.
+            if def.is_annotate {
+                return;
+            }
             // Default parameter expressions evaluate in *our* scope at function-definition time.
-            for default in signature.default_exprs() {
+            for default in def.signature.default_exprs() {
                 collect_referenced_names_from_expr(default, referenced, interner);
             }
             // Recurse into the nested function's body so transitively-captured
             // names propagate out of it. Without this, an intermediate scope
             // that doesn't itself reference a deep capture would not see it
             // — the bug behind issue #477's multi-hop closures.
-            collect_nested_function_references(signature, body, referenced, interner);
+            collect_nested_function_references(&def.signature, &def.body, referenced, interner);
             // Decorators evaluate in *our* scope, so their names are ours to collect.
             for decorator in decorators {
                 collect_referenced_names_from_expr(decorator, referenced, interner);
             }
         }
-        Node::ClassDef {
-            bases,
-            keywords,
-            decorators,
-            ..
-        } => {
-            for base in bases {
+        Node::ClassDef(class_def) => {
+            for base in &class_def.bases {
                 match base {
                     SequenceItem::Value(e) | SequenceItem::Unpack(e) => {
                         collect_referenced_names_from_expr(e, referenced, interner);
                     }
                 }
             }
-            for kw in keywords {
+            for kw in &class_def.keywords {
                 collect_referenced_names_from_expr(&kw.value, referenced, interner);
             }
             // The class body is a separate scope and the name is a binding, so
             // neither is a reference here — but decorators evaluate in *our*
             // scope, so their names are ours to collect.
-            for decorator in decorators {
+            for decorator in &class_def.decorators {
                 collect_referenced_names_from_expr(decorator, referenced, interner);
             }
         }
-        Node::Try(Try {
-            body,
-            handlers,
-            or_else,
-            finally,
-        }) => {
-            for n in body {
+        Node::Try(try_block) => {
+            for n in &try_block.body {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
-            for handler in handlers {
+            for handler in &try_block.handlers {
                 // Exception type expression may reference names
                 if let Some(ref exc_type) = handler.exc_type {
                     collect_referenced_names_from_expr(exc_type, referenced, interner);
@@ -4096,16 +4104,16 @@ fn collect_referenced_names_from_node(
                     collect_referenced_names_from_node(n, referenced, interner);
                 }
             }
-            for n in or_else {
+            for n in &try_block.or_else {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
-            for n in finally {
+            for n in &try_block.finally {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
         }
-        Node::Match { subject, cases, .. } => {
-            collect_referenced_names_from_expr(subject, referenced, interner);
-            for case in cases {
+        Node::Match(match_node) => {
+            collect_referenced_names_from_expr(&match_node.subject, referenced, interner);
+            for case in &match_node.cases {
                 for_each_pattern_expr(&case.pattern, &mut |expr| {
                     collect_referenced_names_from_expr(expr, referenced, interner);
                 });
@@ -4117,19 +4125,17 @@ fn collect_referenced_names_from_node(
                 }
             }
         }
-        Node::With {
-            context, target, body, ..
-        } => {
-            if let Some(target) = target {
+        Node::With(with_node) => {
+            if let Some(target) = &with_node.target {
                 collect_referenced_names_from_unpack_target(target, referenced, interner);
             }
-            collect_referenced_names_from_expr(context, referenced, interner);
-            for n in body {
+            collect_referenced_names_from_expr(&with_node.context, referenced, interner);
+            for n in &with_node.body {
                 collect_referenced_names_from_node(n, referenced, interner);
             }
         }
         // Imports create bindings but don't reference names
-        Node::Import { .. } | Node::ImportFrom { .. } | Node::ImportStar { .. } => {}
+        Node::Import { .. } | Node::ImportFrom(_) | Node::ImportStar { .. } => {}
         Node::Pass
         | Node::SetupClassModule(_)
         | Node::SetupClassAnnotations(_)
@@ -4234,9 +4240,9 @@ fn collect_referenced_names_from_expr(
             collect_referenced_names_from_expr(left, referenced, interner);
             collect_referenced_names_from_expr(right, referenced, interner);
         }
-        Expr::ChainCmp { left, comparisons } => {
-            collect_referenced_names_from_expr(left, referenced, interner);
-            for (_, expr) in comparisons {
+        Expr::ChainCmp(cmp) => {
+            collect_referenced_names_from_expr(&cmp.left, referenced, interner);
+            for (_, expr) in &cmp.comparisons {
                 collect_referenced_names_from_expr(expr, referenced, interner);
             }
         }
@@ -4250,11 +4256,11 @@ fn collect_referenced_names_from_expr(
             collect_referenced_names_from_expr(object, referenced, interner);
             collect_referenced_names_from_expr(index, referenced, interner);
         }
-        Expr::Call { callable, args } => {
-            if let Callable::Name(ident) = callable {
+        Expr::Call(call) => {
+            if let Callable::Name(ident) = &call.callable {
                 collect_name_reference(ident.name_id, referenced, interner);
             }
-            collect_referenced_names_from_args(args, referenced, interner);
+            collect_referenced_names_from_args(&call.args, referenced, interner);
         }
         Expr::AttrCall { object, args, .. } => {
             collect_referenced_names_from_expr(object, referenced, interner);
@@ -4273,18 +4279,31 @@ fn collect_referenced_names_from_expr(
             collect_referenced_names_from_expr(body, referenced, interner);
             collect_referenced_names_from_expr(orelse, referenced, interner);
         }
-        Expr::ListComp { elt, generators, .. }
-        | Expr::SetComp { elt, generators, .. }
-        | Expr::GeneratorRaw { elt, generators, .. } => {
-            collect_referenced_names_from_comprehension(generators, Some(elt), None, referenced, interner);
+        Expr::ListComp(comp) | Expr::SetComp(comp) => {
+            collect_referenced_names_from_comprehension(&comp.generators, Some(&comp.elt), None, referenced, interner);
+        }
+        Expr::GeneratorRaw(gen_expr) => {
+            collect_referenced_names_from_comprehension(
+                &gen_expr.generators,
+                Some(&gen_expr.elt),
+                None,
+                referenced,
+                interner,
+            );
         }
         Expr::Generator(_) => unreachable!("prepared generator during reference analysis"),
-        Expr::DictComp {
-            key, value, generators, ..
-        } => {
-            collect_referenced_names_from_comprehension(generators, None, Some((key, value)), referenced, interner);
+        Expr::DictComp(comp) => {
+            collect_referenced_names_from_comprehension(
+                &comp.generators,
+                None,
+                Some((&comp.key, &comp.value)),
+                referenced,
+                interner,
+            );
         }
-        Expr::LambdaRaw { signature, body, .. } => {
+        Expr::LambdaRaw(lambda) => {
+            let signature = &lambda.signature;
+            let body = &lambda.body;
             // Build set of parameter names (these are local to the lambda, not free variables)
             let lambda_params: AHashSet<StringId> = signature.param_names().collect();
 
@@ -4322,9 +4341,9 @@ fn collect_referenced_names_from_expr(
             // Lambda should only exist after preparation; this function operates on raw expressions
             unreachable!("Expr::Lambda should not exist during scope analysis")
         }
-        Expr::Named { value, .. } => {
+        Expr::Named(named) => {
             // Only the value is referenced; target is being assigned, not read
-            collect_referenced_names_from_expr(value, referenced, interner);
+            collect_referenced_names_from_expr(&named.value, referenced, interner);
         }
         Expr::Slice { lower, upper, step } => {
             if let Some(expr) = lower {

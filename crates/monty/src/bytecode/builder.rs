@@ -766,6 +766,9 @@ impl Offset {
 pub struct RelativeOffset(i16);
 
 impl RelativeOffset {
+    #[cfg(test)]
+    pub(crate) const ZERO: Self = Self(0);
+
     #[must_use]
     pub fn as_i16(self) -> i16 {
         self.0

@@ -167,7 +167,7 @@ fn target_position(target: &UnpackTarget) -> CodeRange {
 /// Whether an expression can resume a pushed/suspended call at its end offset.
 fn return_expr_needs_padding(expr: &ExprLoc) -> bool {
     match &expr.expr {
-        Expr::Call { .. }
+        Expr::Call(_)
         | Expr::AttrCall { .. }
         | Expr::IndirectCall { .. }
         | Expr::Await(_)
@@ -728,13 +728,9 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_expr(object)?;
                 self.compile_store(target)?;
             }
-            Node::UnpackAssign {
-                targets,
-                targets_position,
-                object,
-            } => {
-                self.compile_expr(object)?;
-                self.emit_unpack_store(targets, *targets_position)?;
+            Node::UnpackAssign(assign) => {
+                self.compile_expr(&assign.object)?;
+                self.emit_unpack_store(&assign.targets, assign.targets_position)?;
             }
             Node::OpAssign { target, op, value } => {
                 let opcode = operator_to_inplace_opcode(op);
@@ -743,88 +739,65 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit(opcode)?;
                 self.compile_store(target)?;
             }
-            Node::SubscriptOpAssign {
-                target,
-                index,
-                op,
-                value,
-                target_position,
-            } => {
-                let opcode = operator_to_inplace_opcode(op);
-                self.compile_expr(target)?;
-                self.compile_expr(index)?;
+            Node::SubscriptOpAssign(assign) => {
+                let opcode = operator_to_inplace_opcode(&assign.op);
+                self.compile_expr(&assign.target)?;
+                self.compile_expr(&assign.index)?;
                 self.code.emit(Opcode::Dup2)?;
-                self.code.set_location(*target_position, None);
+                self.code.set_location(assign.target_position, None);
                 self.code.emit(Opcode::BinarySubscr)?;
-                self.compile_expr(value)?;
+                self.compile_expr(&assign.value)?;
                 self.code.emit(opcode)?;
                 self.code.emit(Opcode::Rot3)?;
-                self.code.set_location(*target_position, None);
+                self.code.set_location(assign.target_position, None);
                 self.code.emit(Opcode::StoreSubscr)?;
             }
-            Node::SubscriptAssign {
-                target,
-                index,
-                value,
-                target_position,
-            } => {
-                self.compile_expr(value)?;
-                self.emit_subscript_store(target, index, *target_position)?;
+            Node::SubscriptAssign(assign) => {
+                self.compile_expr(&assign.value)?;
+                self.emit_subscript_store(&assign.target, &assign.index, assign.target_position)?;
             }
-            Node::AttrOpAssign {
-                object,
-                attr,
-                op,
-                value,
-                target_position,
-            } => {
-                let opcode = operator_to_inplace_opcode(op);
-                let name_id = *attr;
-                let name_idx = check_name_index_u16(name_id, *target_position)?;
+            Node::AttrOpAssign(assign) => {
+                let opcode = operator_to_inplace_opcode(&assign.op);
+                let name_id = assign.attr;
+                let name_idx = check_name_index_u16(name_id, assign.target_position)?;
                 // Stack: compile object, dup for later store, load attr, apply op, rotate, store
-                self.compile_expr(object)?; // [obj]
+                self.compile_expr(&assign.object)?; // [obj]
                 self.code.emit(Opcode::Dup)?; // [obj, obj]
-                self.code.set_location(*target_position, None);
+                self.code.set_location(assign.target_position, None);
                 self.code.emit_u16(Opcode::LoadAttr, name_idx)?; // [obj, attr_val]
-                self.compile_expr(value)?; // [obj, attr_val, rhs]
+                self.compile_expr(&assign.value)?; // [obj, attr_val, rhs]
                 self.code.emit(opcode)?; // [obj, result]
                 self.code.emit(Opcode::Rot2)?; // [result, obj]
-                self.code.set_location(*target_position, None);
+                self.code.set_location(assign.target_position, None);
                 self.code.emit_u16(Opcode::StoreAttr, name_idx)?; // []
             }
-            Node::AttrAssign {
-                object,
-                attr,
-                target_position,
-                value,
-            } => {
-                self.compile_expr(value)?;
-                self.emit_attr_store(object, *attr, *target_position)?;
+            Node::AttrAssign(assign) => {
+                self.compile_expr(&assign.value)?;
+                self.emit_attr_store(&assign.object, assign.attr, assign.target_position)?;
             }
-            Node::ChainAssign { targets, object } => {
+            Node::ChainAssign(assign) => {
                 // Python evaluates the RHS once, then assigns to each target in
                 // left-to-right source order. We materialise the value on the stack
                 // and, for every target except the last, emit `Dup` to keep a copy
                 // underneath the target-specific store logic. The final target
                 // consumes the remaining copy, leaving the stack balanced.
-                self.compile_expr(object)?;
-                let (last, rest) = targets.split_last().expect("chained assignment has targets");
+                self.compile_expr(&assign.object)?;
+                let (last, rest) = assign.targets.split_last().expect("chained assignment has targets");
                 for target in rest {
                     self.code.emit(Opcode::Dup)?;
                     self.compile_assign_target(target)?;
                 }
                 self.compile_assign_target(last)?;
             }
-            Node::If { test, body, or_else } => self.compile_if(test, body, or_else)?,
-            Node::For {
-                target,
-                iter,
-                body,
-                or_else,
-            } => self.compile_for(target, iter, body, or_else)?,
-            Node::While { test, body, or_else } => self.compile_while(test, body, or_else)?,
-            Node::Assert { test, msg } => self.compile_assert(test, msg.as_ref())?,
-            Node::Raise { exc, cause } => match (exc, cause) {
+            Node::If(if_node) => self.compile_if(&if_node.test, &if_node.body, &if_node.or_else)?,
+            Node::For(for_node) => {
+                self.compile_for(&for_node.target, &for_node.iter, &for_node.body, &for_node.or_else)?;
+            }
+            Node::While(while_node) => {
+                self.compile_while(&while_node.test, &while_node.body, &while_node.or_else)?;
+            }
+            Node::Assert(assert_node) => self.compile_assert(&assert_node.test, assert_node.msg.as_ref())?,
+            Node::Raise(raise_node) => match (&raise_node.exc, &raise_node.cause) {
                 (Some(exc), Some(cause)) => {
                     self.compile_expr(exc)?;
                     self.compile_expr(cause)?;
@@ -838,23 +811,21 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 (None, _) => self.code.emit(Opcode::Reraise)?,
             },
             Node::FunctionDef { def, decorators } => self.compile_function_def(def, decorators)?,
-            Node::ClassDef {
-                name,
-                bases,
-                keywords,
-                body,
-                decorators,
-                position,
-            } => self.compile_class_def(name, bases, keywords, body, decorators, *position)?,
+            Node::ClassDef(class_def) => self.compile_class_def(
+                &class_def.name,
+                &class_def.bases,
+                &class_def.keywords,
+                &class_def.body,
+                &class_def.decorators,
+                class_def.position,
+            )?,
             Node::Try(try_block) => self.compile_try(try_block)?,
-            Node::Match {
-                subject,
-                cases,
-                position,
-            } => self.compile_match(subject, cases, *position)?,
-            Node::With {
-                context, target, body, ..
-            } => self.compile_with(context, target.as_ref(), body)?,
+            Node::Match(match_node) => {
+                self.compile_match(&match_node.subject, &match_node.cases, match_node.position)?;
+            }
+            Node::With(with_node) => {
+                self.compile_with(&with_node.context, with_node.target.as_ref(), &with_node.body)?;
+            }
             Node::Import { names, lazy } => {
                 for import in names {
                     if *lazy {
@@ -870,19 +841,24 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     }
                 }
             }
-            Node::ImportFrom {
-                module_name,
-                submodules,
-                names,
-                lazy,
-                position,
-            } => {
-                if *lazy {
-                    for (name, binding) in names {
-                        self.compile_lazy_import(*module_name, submodules, Some(*name), binding, false)?;
+            Node::ImportFrom(import_from) => {
+                if import_from.lazy {
+                    for (name, binding) in &import_from.names {
+                        self.compile_lazy_import(
+                            import_from.module_name,
+                            &import_from.submodules,
+                            Some(*name),
+                            binding,
+                            false,
+                        )?;
                     }
                 } else {
-                    self.compile_import_from(*module_name, submodules, names, *position)?;
+                    self.compile_import_from(
+                        import_from.module_name,
+                        &import_from.submodules,
+                        &import_from.names,
+                        import_from.position,
+                    )?;
                 }
             }
             Node::ImportStar {
@@ -1455,8 +1431,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit(cmp_operator_to_opcode(*op))?;
             }
 
-            Expr::ChainCmp { left, comparisons } => {
-                self.compile_chain_comparison(left, comparisons, expr_loc.position, ExprResult::Value)?;
+            Expr::ChainCmp(cmp) => {
+                self.compile_chain_comparison(&cmp.left, &cmp.comparisons, expr_loc.position, ExprResult::Value)?;
             }
 
             Expr::Not(operand) => {
@@ -1607,8 +1583,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit_u16(Opcode::LoadAttr, name_idx)?;
             }
 
-            Expr::Call { callable, args } => {
-                self.compile_call(callable, args, expr_loc.position)?;
+            Expr::Call(call) => {
+                self.compile_call(&call.callable, &call.args, expr_loc.position)?;
             }
 
             Expr::AttrCall { object, attr, args } => {
@@ -1633,38 +1609,25 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit_u16(Opcode::BuildFString, part_count)?;
             }
 
-            Expr::ListComp {
-                elt,
-                generators,
-                captured_slots,
-            } => {
-                self.compile_list_comp(elt, generators, captured_slots)?;
+            Expr::ListComp(comp) => {
+                self.compile_list_comp(&comp.elt, &comp.generators, &comp.captured_slots)?;
             }
 
-            Expr::SetComp {
-                elt,
-                generators,
-                captured_slots,
-            } => {
-                self.compile_set_comp(elt, generators, captured_slots)?;
+            Expr::SetComp(comp) => {
+                self.compile_set_comp(&comp.elt, &comp.generators, &comp.captured_slots)?;
             }
 
-            Expr::DictComp {
-                key,
-                value,
-                generators,
-                captured_slots,
-            } => {
-                self.compile_dict_comp(key, value, generators, captured_slots)?;
+            Expr::DictComp(comp) => {
+                self.compile_dict_comp(&comp.key, &comp.value, &comp.generators, &comp.captured_slots)?;
             }
 
             Expr::Generator(generator) => self.compile_generator_expression(generator)?,
-            Expr::GeneratorRaw { .. } => unreachable!("unprepared generator expression"),
+            Expr::GeneratorRaw(_) => unreachable!("unprepared generator expression"),
             Expr::Lambda { func_def } => {
                 self.compile_lambda(func_def)?;
             }
 
-            Expr::LambdaRaw { .. } => {
+            Expr::LambdaRaw(_) => {
                 // LambdaRaw should be converted to Lambda during prepare phase
                 unreachable!("Expr::LambdaRaw should not exist after prepare phase")
             }
@@ -1722,13 +1685,13 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit(Opcode::BuildSlice)?;
             }
 
-            Expr::Named { target, value } => {
+            Expr::Named(named) => {
                 // Compile the value expression (leaves result on stack)
-                self.compile_expr(value)?;
+                self.compile_expr(&named.value)?;
                 // Duplicate so value remains after store
                 self.code.emit(Opcode::Dup)?;
                 // Store to target (pops one copy)
-                self.compile_store(target)?;
+                self.compile_store(&named.target)?;
             }
         }
         Ok(())
@@ -2028,8 +1991,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 op: op @ (Operator::And | Operator::Or),
                 right,
             } => self.compile_bool_op(left, op, right, result),
-            Expr::ChainCmp { left, comparisons } if result != ExprResult::ShortCircuitValueAndTruth => {
-                self.compile_chain_comparison(left, comparisons, expr.position, result)
+            Expr::ChainCmp(cmp) if result != ExprResult::ShortCircuitValueAndTruth => {
+                self.compile_chain_comparison(&cmp.left, &cmp.comparisons, expr.position, result)
             }
             Expr::IfElse { test, body, orelse } if result != ExprResult::ShortCircuitValueAndTruth => {
                 self.compile_if_else_expr(test, body, orelse, result)

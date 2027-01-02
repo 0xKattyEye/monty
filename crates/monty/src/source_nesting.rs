@@ -100,6 +100,8 @@ struct DeepAstCheck<'a> {
     pending: Vec<(Nested<'a>, usize)>,
     /// Depth of the node being walked; its children are one deeper.
     depth: usize,
+    /// Maximum permitted AST depth.
+    limit: usize,
 }
 
 /// A statement, expression or pattern: the nodes an AST nests without limit.
@@ -114,6 +116,7 @@ impl DeepAstCheck<'_> {
         let mut check = DeepAstCheck {
             pending: Vec::new(),
             depth: 0,
+            limit,
         };
         match module {
             Mod::Module(module) => check.visit_body(&module.body),
@@ -130,6 +133,19 @@ impl DeepAstCheck<'_> {
         }
         None
     }
+
+    fn is_leaf_expr(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Name(_)
+                | Expr::NumberLiteral(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+                | Expr::BooleanLiteral(_)
+                | Expr::NoneLiteral(_)
+                | Expr::EllipsisLiteral(_)
+        )
+    }
 }
 
 impl Nested<'_> {
@@ -144,10 +160,25 @@ impl Nested<'_> {
 
 impl<'a> Visitor<'a> for DeepAstCheck<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.depth < self.limit {
+            match stmt {
+                Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) => return,
+                Stmt::Assign(assign)
+                    if assign.targets.iter().all(Self::is_leaf_expr) && Self::is_leaf_expr(&assign.value) =>
+                {
+                    return;
+                }
+                Stmt::Expr(expr_stmt) if Self::is_leaf_expr(&expr_stmt.value) => return,
+                _ => {}
+            }
+        }
         self.pending.push((Nested::Stmt(stmt), self.depth + 1));
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth < self.limit && Self::is_leaf_expr(expr) {
+            return;
+        }
         self.pending.push((Nested::Expr(expr), self.depth + 1));
     }
 
@@ -299,6 +330,9 @@ fn nesting_bound_exceeded_within(source: &str, mode: Mode, limit: u32, string_de
     if string_depth > MAX_STRING_LITERAL_DEPTH {
         return Some(TextRange::up_to(source.text_len()));
     }
+    if can_short_circuit_nesting_scan(source) {
+        return None;
+    }
     let mut lexer = lex(source, mode);
     let mut scanner = Scanner::new(limit);
     loop {
@@ -341,6 +375,75 @@ fn string_literal_contents(literal: &str) -> Option<(&str, Mode)> {
     quoted.ends_with(closer).then_some((inner, mode))
 }
 
+/// Returns `true` when `source` is provably unable to increase [`Scanner::total`]
+/// above zero, so the pre-parse lexer pass cannot exceed `limit`.
+///
+/// Every byte or keyword that can open a bracketed/interpolated level, indent a
+/// block, recurse as a prefix/tight operator, or open a `lambda`/`else`/`case`
+/// construct causes this check to return `false` and run the full lexer.
+fn can_short_circuit_nesting_scan(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    if bytes.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+        return false;
+    }
+    let mut i = 0;
+    let mut prev_newline = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if prev_newline {
+            if b == b' ' || b == b'\t' {
+                return false;
+            }
+            prev_newline = false;
+        }
+        if b == b'\n' {
+            prev_newline = true;
+            i += 1;
+            continue;
+        }
+        if !matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'_'
+                | b' '
+                | b','
+                | b'.'
+                | b';'
+                | b':'
+                | b'='
+                | b'<'
+                | b'>'
+                | b'!'
+                | b'/'
+                | b'%'
+                | b'&'
+                | b'|'
+                | b'^'
+        ) {
+            return false;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &bytes[start..i];
+            if matches!(
+                word,
+                b"not" | b"await" | b"yield" | b"async" | b"lambda" | b"case" | b"else"
+            ) {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Token-by-token model of the frames ruff's parser holds open.
 ///
 /// ruff recurses on every bracketed expression, prefix operator, `**` right
@@ -350,8 +453,12 @@ fn string_literal_contents(literal: &str) -> Option<(&str, Mode)> {
 /// anything ambiguous stays charged, so the model only ever overcounts.
 struct Scanner {
     limit: u32,
-    /// Open bracket levels, bottom entry being the module or expression itself.
-    levels: Vec<Level>,
+    /// Inline storage for shallow bracket nesting (covers almost every file without heap allocation).
+    inline: [Level; 8],
+    /// Number of active levels stored in `inline` when `overflow` is empty.
+    inline_len: usize,
+    /// Overflow stack once nesting exceeds `inline.len()`.
+    overflow: Vec<Level>,
     /// Open indented blocks.
     indent: u32,
     /// Whether the previous token can end an operand, making a following
@@ -365,6 +472,7 @@ struct Scanner {
 }
 
 /// Frames open at one bracket level.
+#[derive(Clone, Copy)]
 struct Level {
     kind: LevelKind,
     /// Prefix operators and `**` right operands: any lower-precedence binary
@@ -393,9 +501,13 @@ enum LevelKind {
 
 impl Scanner {
     fn new(limit: u32) -> Self {
+        let mut inline = [const { Level::new(LevelKind::Top) }; 8];
+        inline[0] = Level::new(LevelKind::Top);
         Self {
             limit,
-            levels: vec![Level::new(LevelKind::Top)],
+            inline,
+            inline_len: 1,
+            overflow: Vec::new(),
             indent: 0,
             prev_ends_operand: false,
             in_pattern: false,
@@ -541,17 +653,34 @@ impl Scanner {
     }
 
     fn top(&mut self) -> &mut Level {
-        self.levels.last_mut().expect("the bottom level is never popped")
+        if self.overflow.is_empty() {
+            &mut self.inline[self.inline_len - 1]
+        } else {
+            self.overflow.last_mut().expect("overflow is non-empty")
+        }
     }
 
     fn push(&mut self, kind: LevelKind) -> bool {
-        self.levels.push(Level::new(kind));
+        if self.overflow.is_empty() {
+            if self.inline_len < self.inline.len() {
+                self.inline[self.inline_len] = Level::new(kind);
+                self.inline_len += 1;
+            } else {
+                self.overflow.push(Level::new(kind));
+            }
+        } else {
+            self.overflow.push(Level::new(kind));
+        }
         self.add(1)
     }
 
     fn pop(&mut self) {
-        if self.levels.len() > 1 {
-            let level = self.levels.pop().expect("length checked above");
+        if !self.overflow.is_empty() {
+            let level = self.overflow.pop().expect("overflow is non-empty");
+            self.total -= 1 + level.tight + level.loose;
+        } else if self.inline_len > 1 {
+            self.inline_len -= 1;
+            let level = self.inline[self.inline_len];
             self.total -= 1 + level.tight + level.loose;
         }
     }
@@ -588,7 +717,7 @@ impl Scanner {
 }
 
 impl Level {
-    fn new(kind: LevelKind) -> Self {
+    const fn new(kind: LevelKind) -> Self {
         Self {
             kind,
             tight: 0,
@@ -692,5 +821,62 @@ impl<'a> Visitor<'a> for AstDepth<'_> {
         if contents.len() > DROP_SAFE_DEPTH {
             Dismantler::dismantle(parsed.into_syntax());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_circuit_agrees_with_full_lexer_on_flat_and_nested_sources() {
+        assert!(can_short_circuit_nesting_scan(&"x = 1\n".repeat(1_000)));
+        assert_eq!(
+            nesting_bound_exceeded(&"x = 1\n".repeat(1_000), Mode::Module, 200),
+            None
+        );
+
+        for nested in [
+            "if x:\n    pass\nelse:\n    pass\n",
+            "x = a if b else c\n",
+            "x = not y\n",
+            "x = await y\n",
+            "def f():\n    yield 1\n",
+            "async def f():\n    pass\n",
+            "f = lambda x: x\n",
+            "match x:\n    case 1:\n        pass\n",
+            "  x = 1\n",
+            "\tx = 1\n",
+            "x = (1)\n",
+            "x = [1]\n",
+            "x = {1}\n",
+            "x = 'else'\n",
+            "x = 1 # else\n",
+            "x = 1 + 2\n",
+            "x = \\\n    1\n",
+            "x = 1\r\n",
+        ] {
+            assert!(
+                !can_short_circuit_nesting_scan(nested),
+                "expected full lexer fallback for {nested:?}"
+            );
+        }
+
+        let deep = "(".repeat(250) + "1" + &")".repeat(250);
+        assert!(!can_short_circuit_nesting_scan(&deep));
+        assert!(nesting_bound_exceeded(&deep, Mode::Module, 200).is_some());
+    }
+
+    #[test]
+    fn deep_ast_check_handles_flat_assigns_and_exact_boundary() {
+        let flat = "x = 1\n".repeat(500);
+        let parsed = parse_unchecked(&flat, ParseOptions::from(Mode::Module));
+        assert_eq!(DeepAstCheck::exceeded(parsed.syntax(), 2), None);
+
+        let nested = "x = [[[1]]]\n";
+        let parsed = parse_unchecked(nested, ParseOptions::from(Mode::Module));
+        // `Stmt::Assign` (1) -> `Expr::List` (2) -> `Expr::List` (3) -> `Expr::List` (4) -> `Expr::NumberLiteral` (5).
+        assert!(DeepAstCheck::exceeded(parsed.syntax(), 4).is_some());
+        assert_eq!(DeepAstCheck::exceeded(parsed.syntax(), 5), None);
     }
 }

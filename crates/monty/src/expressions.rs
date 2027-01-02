@@ -71,18 +71,61 @@ pub enum CaptureSource {
 ///
 /// The name is stored as a `StringId` which indexes into the string interner.
 /// To get the actual string, look it up in the `Interns` storage.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+///
+/// `opt_namespace_id` is stored as separate `NamespaceId` + `bool` fields so
+/// `Identifier` packs into 20 bytes (all 65,536 `u16` slots remain valid, while
+/// avoiding 4-byte `Option<u16>` padding).
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Identifier {
     #[serde(rename = "P")]
     pub position: CodeRange,
     /// Interned name ID - look up in Interns to get the actual string.
     #[serde(rename = "N")]
     pub name_id: StringId,
-    #[serde(rename = "I")]
-    opt_namespace_id: Option<NamespaceId>,
+    #[serde(rename = "I", serialize_with = "serialize_opt_namespace_id")]
+    opt_namespace_id: NamespaceId,
+    #[serde(skip)]
+    has_namespace_id: bool,
     /// Which namespace this identifier refers to (determined at prepare time)
     #[serde(rename = "S")]
     pub scope: NameScope,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde `serialize_with` passes `&FieldType`"
+)]
+fn serialize_opt_namespace_id<S: serde::Serializer>(id: &NamespaceId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_some(id)
+}
+
+impl<'de> serde::Deserialize<'de> for Identifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct RawIdentifier {
+            #[serde(rename = "P")]
+            position: CodeRange,
+            #[serde(rename = "N")]
+            name_id: StringId,
+            #[serde(rename = "I")]
+            opt_namespace_id: Option<NamespaceId>,
+            #[serde(rename = "S")]
+            scope: NameScope,
+        }
+
+        let raw = RawIdentifier::deserialize(deserializer)?;
+        let (opt_namespace_id, has_namespace_id) = match raw.opt_namespace_id {
+            Some(id) => (id, true),
+            None => (NamespaceId::UNRESOLVED, false),
+        };
+        Ok(Self {
+            position: raw.position,
+            name_id: raw.name_id,
+            opt_namespace_id,
+            has_namespace_id,
+            scope: raw.scope,
+        })
+    }
 }
 
 impl Identifier {
@@ -91,7 +134,8 @@ impl Identifier {
         Self {
             name_id,
             position,
-            opt_namespace_id: None,
+            opt_namespace_id: NamespaceId::UNRESOLVED,
+            has_namespace_id: false,
             scope: NameScope::Local,
         }
     }
@@ -101,14 +145,15 @@ impl Identifier {
         Self {
             name_id,
             position,
-            opt_namespace_id: Some(namespace_id),
+            opt_namespace_id: namespace_id,
+            has_namespace_id: true,
             scope,
         }
     }
 
     pub fn namespace_id(&self) -> NamespaceId {
+        debug_assert!(self.has_namespace_id, "Identifier not prepared with namespace_id");
         self.opt_namespace_id
-            .expect("Identifier not prepared with namespace_id")
     }
 }
 
@@ -200,12 +245,8 @@ pub enum Expr {
     ///
     /// The `callable` can be a Builtin, ExcType (resolved at parse time), or a Name
     /// that will be looked up in the namespace at runtime.
-    Call {
-        callable: Callable,
-        /// ArgExprs is relatively large and would require Box anyway since it uses ExprLoc, so keep Expr small
-        /// by using a box here
-        args: Box<ArgExprs>,
-    },
+    /// Boxed so `Callable` + `Box<ArgExprs>` do not widen every `Expr` / `ExprLoc`.
+    Call(Box<CallExpr>),
     /// Method call on an object (e.g., `obj.method(args)`).
     ///
     /// The object expression is evaluated first, then the method is looked up
@@ -251,12 +292,8 @@ pub enum Expr {
     /// only once and short-circuit on the first false result. Compiled to bytecode
     /// that uses stack manipulation (Dup, Rot) rather than temporary variables,
     /// avoiding namespace pollution.
-    ChainCmp {
-        /// The leftmost operand in the chain.
-        left: Box<ExprLoc>,
-        /// Sequence of (operator, operand) pairs: `[(op1, b), (op2, c), ...]`
-        comparisons: Vec<(CmpOperator, ExprLoc)>,
-    },
+    /// Boxed so `Vec<(CmpOperator, ExprLoc)>` does not widen every `Expr` / `ExprLoc`.
+    ChainCmp(Box<ChainCmpExpr>),
     /// List literal: `[a, *b, c]`
     ///
     /// Each element is a `SequenceItem` which may be a plain value or an `*unpack`.
@@ -332,51 +369,28 @@ pub enum Expr {
     ///
     /// Builds a new list by iterating and optionally filtering. Loop variables
     /// are scoped to the comprehension and do not leak to the enclosing scope.
-    ListComp {
-        elt: Box<ExprLoc>,
-        generators: Vec<Comprehension>,
-        /// Lexical target slots captured by callables in this comprehension.
-        captured_slots: Vec<u16>,
-    },
+    /// Boxed so comprehension fields do not widen every `Expr` / `ExprLoc`.
+    ListComp(Box<SingleCompExpr>),
     /// Set comprehension: `{elt for target in iter if cond...}`
     ///
     /// Builds a new set by iterating and optionally filtering. Duplicate values
     /// are deduplicated. Loop variables are scoped to the comprehension.
-    SetComp {
-        elt: Box<ExprLoc>,
-        generators: Vec<Comprehension>,
-        /// Lexical target slots captured by callables in this comprehension.
-        captured_slots: Vec<u16>,
-    },
+    /// Boxed so comprehension fields do not widen every `Expr` / `ExprLoc`.
+    SetComp(Box<SingleCompExpr>),
     /// Dict comprehension: `{key: value for target in iter if cond...}`
     ///
     /// Builds a new dict by iterating and optionally filtering. Later values
     /// overwrite earlier ones for duplicate keys. Loop variables are scoped
     /// to the comprehension.
-    DictComp {
-        key: Box<ExprLoc>,
-        value: Box<ExprLoc>,
-        generators: Vec<Comprehension>,
-        /// Lexical target slots captured by callables in this comprehension.
-        captured_slots: Vec<u16>,
-    },
+    /// Boxed so comprehension fields do not widen every `Expr` / `ExprLoc`.
+    DictComp(Box<DictCompExpr>),
     /// Raw lambda expression from the parser, before preparation.
     ///
     /// This variant is produced during parsing and contains unprepared data.
     /// During the prepare phase, it gets converted to `Expr::Lambda` with a
     /// fully prepared `PreparedFunctionDef`.
-    LambdaRaw {
-        /// The interned `<lambda>` name ID.
-        name_id: StringId,
-        /// What precedes `<lambda>` in the `__qualname__`; `None` when it is just `<lambda>`.
-        qualname_prefix: Option<StringId>,
-        /// The parsed lambda signature (parameters and defaults).
-        signature: ParsedSignature,
-        /// The lambda body expression (not yet prepared).
-        body: Box<ExprLoc>,
-        /// Whether the body contains `yield`, so calling the lambda creates a generator.
-        is_generator: bool,
-    },
+    /// Boxed so `ParsedSignature` does not widen every `Expr` / `ExprLoc`.
+    LambdaRaw(Box<RawLambda>),
     /// Lambda expression: `lambda args: body` (prepared form).
     ///
     /// A lambda is an anonymous function that returns a single expression.
@@ -396,20 +410,98 @@ pub enum Expr {
     ///
     /// Per PEP 572, in comprehensions the target binds in the enclosing scope,
     /// not the comprehension's implicit scope.
-    Named {
-        target: Identifier,
-        value: Box<ExprLoc>,
-    },
+    /// Boxed so `Identifier + Box<ExprLoc>` does not widen every `Expr` / `ExprLoc`.
+    Named(Box<NamedExpr>),
     /// A generator expression before its synthetic function scope is prepared.
-    GeneratorRaw {
-        name_id: StringId,
-        /// What precedes `<genexpr>` in the generator's `__qualname__`.
-        qualname_prefix: Option<StringId>,
-        elt: Box<ExprLoc>,
-        generators: Vec<Comprehension>,
-    },
+    /// Boxed so generator fields do not widen every `Expr` / `ExprLoc`.
+    GeneratorRaw(Box<RawGeneratorExpr>),
     /// A generator expression with a prepared child scope.
     Generator(Box<PreparedGeneratorExpression>),
+}
+
+/// Payload for [`Expr::Call`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CallExpr {
+    pub callable: Callable,
+    pub args: Box<ArgExprs>,
+}
+
+/// Payload for [`Expr::ChainCmp`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChainCmpExpr {
+    /// The leftmost operand in the chain.
+    pub left: Box<ExprLoc>,
+    /// Sequence of (operator, operand) pairs: `[(op1, b), (op2, c), ...]`
+    pub comparisons: Vec<(CmpOperator, ExprLoc)>,
+}
+
+/// Payload for [`Expr::Named`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NamedExpr {
+    pub target: Identifier,
+    pub value: Box<ExprLoc>,
+}
+
+/// Payload for [`Expr::ListComp`] and [`Expr::SetComp`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SingleCompExpr {
+    pub elt: Box<ExprLoc>,
+    pub generators: Vec<Comprehension>,
+    /// Lexical target slots captured by callables in this comprehension.
+    pub captured_slots: Vec<u16>,
+}
+
+/// Payload for [`Expr::DictComp`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DictCompExpr {
+    pub key: Box<ExprLoc>,
+    pub value: Box<ExprLoc>,
+    pub generators: Vec<Comprehension>,
+    /// Lexical target slots captured by callables in this comprehension.
+    pub captured_slots: Vec<u16>,
+}
+
+/// Payload for [`Expr::LambdaRaw`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RawLambda {
+    /// The interned `<lambda>` name ID.
+    pub name_id: StringId,
+    /// What precedes `<lambda>` in the `__qualname__`; `None` when it is just `<lambda>`.
+    pub qualname_prefix: Option<StringId>,
+    /// The parsed lambda signature (parameters and defaults).
+    pub signature: ParsedSignature,
+    /// The lambda body expression (not yet prepared).
+    pub body: Box<ExprLoc>,
+    /// Whether the body contains `yield`, so calling the lambda creates a generator.
+    pub is_generator: bool,
+}
+
+/// Payload for [`Expr::GeneratorRaw`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RawGeneratorExpr {
+    pub name_id: StringId,
+    /// What precedes `<genexpr>` in the generator's `__qualname__`.
+    pub qualname_prefix: Option<StringId>,
+    pub elt: Box<ExprLoc>,
+    pub generators: Vec<Comprehension>,
+}
+
+/// Payload for [`Node::ClassDef`], boxed to keep `Node<F>` compact.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClassDef<F> {
+    /// The class name identifier (resolved to an enclosing-scope slot at prepare time).
+    pub name: Identifier,
+    /// The base classes to inherit from (may include `*unpack` items).
+    pub bases: Vec<SequenceItem>,
+    /// Keyword arguments passed to the class definition (e.g. `class Sub(Base, extra="val"):`).
+    pub keywords: Vec<Kwarg>,
+    /// The class statements compiled as a function taking the namespace mapping.
+    pub body: F,
+    /// In source order; evaluated in the enclosing scope and applied
+    /// bottom-up (`cls = deco(cls)`), like CPython.
+    pub decorators: Vec<ExprLoc>,
+    /// Source position of the `class` statement (for error reporting).
+    pub position: CodeRange,
 }
 
 /// Target for unpacking or deletion: a name, attribute, subscript, nested group
@@ -699,14 +791,8 @@ pub enum Node<F> {
     Delete(Vec<UnpackTarget>),
     Return(Option<ExprLoc>),
     /// `raise exc from cause`; a bare `raise` has neither.
-    Raise {
-        exc: Option<ExprLoc>,
-        cause: Option<ExprLoc>,
-    },
-    Assert {
-        test: ExprLoc,
-        msg: Option<ExprLoc>,
-    },
+    Raise(Box<RaiseNode>),
+    Assert(Box<AssertNode>),
     Assign {
         target: Identifier,
         object: ExprLoc,
@@ -715,13 +801,7 @@ pub enum Node<F> {
     ///
     /// The right-hand side is evaluated, then unpacked into the targets in order.
     /// Supports nested unpacking like `(a, b), c = ((1, 2), 'x')`.
-    UnpackAssign {
-        /// The targets to unpack into (can be names or nested tuples)
-        targets: Vec<UnpackTarget>,
-        /// Source position covering all targets (for error message caret placement)
-        targets_position: CodeRange,
-        object: ExprLoc,
-    },
+    UnpackAssign(Box<UnpackAssignNode>),
     OpAssign {
         target: Identifier,
         op: Operator,
@@ -736,51 +816,25 @@ pub enum Node<F> {
     /// have side effects and CPython only evaluates them once.
     /// The `target` is an arbitrary expression evaluating to the container — it can be
     /// a simple name, a nested subscript (`a[0]`), or an attribute access (`obj.field`).
-    SubscriptOpAssign {
-        target: ExprLoc,
-        index: ExprLoc,
-        op: Operator,
-        /// The right-hand side value of the augmented assignment (e.g., `1` in `a[0] += 1`).
-        value: ExprLoc,
-        /// Position of the subscript expression (e.g., `totals[key]`) for traceback carets.
-        target_position: CodeRange,
-    },
+    SubscriptOpAssign(Box<SubscriptOpAssignNode>),
     /// Subscript assignment (e.g., `lst[0] = value` or `a[0][1] = value`).
     ///
     /// The `target` is an arbitrary expression evaluating to the container — it can be
     /// a simple name, a nested subscript (`a[0]`), or an attribute access (`obj.field`).
-    SubscriptAssign {
-        target: ExprLoc,
-        index: ExprLoc,
-        value: ExprLoc,
-        /// Position of the subscript expression (e.g., `lst[10]`) for traceback carets.
-        target_position: CodeRange,
-    },
+    SubscriptAssign(Box<SubscriptAssignNode>),
     /// Augmented attribute assignment (e.g., `point.x += 1` or `a.b.c -= 5`).
     ///
     /// Evaluates the object expression once, loads the attribute, performs the
     /// inplace operation with the right-hand side, then stores the result back.
     /// The `object` is an arbitrary expression — it can be a name, a subscript,
     /// or a chained attribute access.
-    AttrOpAssign {
-        object: ExprLoc,
-        attr: StringId,
-        op: Operator,
-        value: ExprLoc,
-        /// Position of the attribute expression (e.g., `point.x`) for traceback carets.
-        target_position: CodeRange,
-    },
+    AttrOpAssign(Box<AttrOpAssignNode>),
     /// Attribute assignment (e.g., `point.x = 5` or `a.b.c = 5`).
     ///
     /// Assigns a value to an attribute on an object. For mutable dataclasses,
     /// this sets the field value. Returns an error for immutable objects.
     /// Supports chained attribute access on the left-hand side.
-    AttrAssign {
-        object: ExprLoc,
-        attr: StringId,
-        target_position: CodeRange,
-        value: ExprLoc,
-    },
+    AttrAssign(Box<AttrAssignNode>),
     /// Chained assignment (e.g., `a = b = c = value` or `a = lst[i] = obj.x = value`).
     ///
     /// Python evaluates the right-hand side exactly once and then assigns the resulting
@@ -791,28 +845,13 @@ pub enum Node<F> {
     /// Only emitted when there are two or more targets; single-target assignments still
     /// use the simpler `Assign`/`UnpackAssign`/`SubscriptAssign`/`AttrAssign` variants
     /// so the hot path stays flat.
-    ChainAssign {
-        /// Targets to assign to, in left-to-right source order.
-        targets: Vec<AssignTarget>,
-        /// The right-hand side expression, evaluated exactly once.
-        object: ExprLoc,
-    },
-    For {
-        /// Loop target - either a single identifier or tuple unpacking pattern.
-        target: UnpackTarget,
-        iter: ExprLoc,
-        body: Vec<Self>,
-        or_else: Vec<Self>,
-    },
+    ChainAssign(Box<ChainAssignNode>),
+    For(Box<ForNode<Self>>),
     /// While loop statement: `while test: body [else: orelse]`
     ///
     /// Executes body repeatedly while test is truthy. If the loop exits normally
     /// (not via break), the else block runs.
-    While {
-        test: ExprLoc,
-        body: Vec<Self>,
-        or_else: Vec<Self>,
-    },
+    While(Box<WhileNode<Self>>),
     /// Break statement - exits the innermost loop.
     ///
     /// When executed, control flow jumps past the loop's else block (if any).
@@ -827,21 +866,20 @@ pub enum Node<F> {
     Continue {
         position: CodeRange,
     },
-    If {
-        test: ExprLoc,
-        body: Vec<Self>,
-        or_else: Vec<Self>,
-    },
+    If(Box<IfNode<Self>>),
     /// Function definition (e.g. `def foo(): ...`).
     ///
     /// Decorators live on the statement rather than inside `F` because `F` is
     /// also a class body and a method, neither of which can carry them — and
     /// because a decorator is part of the `def` statement, not of the function
     /// object it produces. Mirrors [`Node::ClassDef`].
+    ///
+    /// `def` is boxed so `RawFunctionDef` / `PreparedFunctionDef` do not widen
+    /// every `Node<F>` in the AST.
     FunctionDef {
         /// The function itself: signature and body, riding the `F` =
         /// Raw→Prepared pipeline.
-        def: F,
+        def: Box<F>,
         /// In source order; evaluated in the enclosing scope and applied
         /// bottom-up (`foo = deco(foo)`), like CPython.
         decorators: Vec<ExprLoc>,
@@ -850,21 +888,8 @@ pub enum Node<F> {
     ///
     /// The enclosing scope prepares the namespace, calls the body with it, then
     /// passes it to the metaclass and applies the decorators.
-    ClassDef {
-        /// The class name identifier (resolved to an enclosing-scope slot at prepare time).
-        name: Identifier,
-        /// The base classes to inherit from (may include `*unpack` items).
-        bases: Vec<SequenceItem>,
-        /// Keyword arguments passed to the class definition (e.g. `class Sub(Base, extra="val"):`).
-        keywords: Vec<Kwarg>,
-        /// The class statements compiled as a function taking the namespace mapping.
-        body: F,
-        /// In source order; evaluated in the enclosing scope and applied
-        /// bottom-up (`cls = deco(cls)`), like CPython.
-        decorators: Vec<ExprLoc>,
-        /// Source position of the `class` statement (for error reporting).
-        position: CodeRange,
-    },
+    /// Boxed so `ClassDef<F>` does not widen every `Node<F>` in the AST.
+    ClassDef(Box<ClassDef<F>>),
     /// Global variable declaration. Only present in parsed form, consumed during prepare.
     ///
     /// Declares that the listed names refer to module-level (global) variables,
@@ -885,18 +910,14 @@ pub enum Node<F> {
     ///
     /// Executes body, catches matching exceptions with handlers, runs else if no exception,
     /// and always runs finally.
-    Try(Try<Self>),
+    /// Boxed so the four `Try` vectors do not widen every `Node<F>` in the AST.
+    Try(Box<Try<Self>>),
     /// `match SUBJECT:` with one or more `case` clauses (PEP 634).
     ///
     /// The subject is evaluated once; cases are tried top to bottom and the
     /// first whose pattern matches (and whose guard, if any, is truthy) runs.
     /// Nothing happens when no case matches. See `limitations/match.md`.
-    Match {
-        subject: ExprLoc,
-        cases: Vec<MatchCase<Self>>,
-        /// Source position of the `match` statement, for caret placement.
-        position: CodeRange,
-    },
+    Match(Box<MatchNode<Self>>),
     /// `with EXPR [as TARGET]: BODY` — runs BODY with a context manager.
     ///
     /// Semantics match CPython: `EXPR` is evaluated, `__enter__` is called on
@@ -914,12 +935,7 @@ pub enum Node<F> {
     /// nodes by the parser, so this variant only ever carries a single
     /// context. See `parse.rs` for the lowering and `limitations/with.md`
     /// for the user-facing semantics.
-    With {
-        context: ExprLoc,
-        target: Option<UnpackTarget>,
-        body: Vec<Self>,
-        position: CodeRange,
-    },
+    With(Box<WithNode<Self>>),
     /// Import statement (e.g., `import sys`, `import sys, os`, `import sys as s`).
     ///
     /// Loads one or more modules and binds them to names in the current namespace.
@@ -933,19 +949,7 @@ pub enum Node<F> {
     /// From-import statement (e.g., `from typing import TYPE_CHECKING`).
     ///
     /// Imports specific names from a module into the current namespace.
-    ImportFrom {
-        /// The top-level module to load (`a` for `from a.b import c`).
-        module_name: StringId,
-        /// The further components of a dotted module name, in order.
-        submodules: Vec<Submodule>,
-        /// Names to import: (import_name, binding) pairs.
-        /// The import_name is the name in the module, the binding is the local name
-        /// (alias if provided, otherwise the import name) with resolved namespace slot.
-        names: Vec<(StringId, Identifier)>,
-        lazy: bool,
-        /// Source position for error reporting.
-        position: CodeRange,
-    },
+    ImportFrom(Box<ImportFromNode>),
     /// Wildcard import (`from m import *`), binding the names in `m.__all__`,
     /// or every public name of `m` when it has none.
     ///
@@ -962,6 +966,125 @@ pub enum Node<F> {
         /// Position of the `*`, where CPython anchors the module-level `SyntaxError`.
         star_position: CodeRange,
     },
+}
+
+/// Payload for [`Node::Raise`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RaiseNode {
+    pub exc: Option<ExprLoc>,
+    pub cause: Option<ExprLoc>,
+}
+
+/// Payload for [`Node::Assert`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AssertNode {
+    pub test: ExprLoc,
+    pub msg: Option<ExprLoc>,
+}
+
+/// Payload for [`Node::UnpackAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UnpackAssignNode {
+    pub targets: Vec<UnpackTarget>,
+    pub targets_position: CodeRange,
+    pub object: ExprLoc,
+}
+
+/// Payload for [`Node::SubscriptOpAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptOpAssignNode {
+    pub target: ExprLoc,
+    pub index: ExprLoc,
+    pub op: Operator,
+    pub value: ExprLoc,
+    pub target_position: CodeRange,
+}
+
+/// Payload for [`Node::SubscriptAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptAssignNode {
+    pub target: ExprLoc,
+    pub index: ExprLoc,
+    pub value: ExprLoc,
+    pub target_position: CodeRange,
+}
+
+/// Payload for [`Node::AttrOpAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AttrOpAssignNode {
+    pub object: ExprLoc,
+    pub attr: StringId,
+    pub op: Operator,
+    pub value: ExprLoc,
+    pub target_position: CodeRange,
+}
+
+/// Payload for [`Node::AttrAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AttrAssignNode {
+    pub object: ExprLoc,
+    pub attr: StringId,
+    pub target_position: CodeRange,
+    pub value: ExprLoc,
+}
+
+/// Payload for [`Node::ChainAssign`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChainAssignNode {
+    pub targets: Vec<AssignTarget>,
+    pub object: ExprLoc,
+}
+
+/// Payload for [`Node::For`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ForNode<N> {
+    pub target: UnpackTarget,
+    pub iter: ExprLoc,
+    pub body: Vec<N>,
+    pub or_else: Vec<N>,
+}
+
+/// Payload for [`Node::While`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WhileNode<N> {
+    pub test: ExprLoc,
+    pub body: Vec<N>,
+    pub or_else: Vec<N>,
+}
+
+/// Payload for [`Node::If`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IfNode<N> {
+    pub test: ExprLoc,
+    pub body: Vec<N>,
+    pub or_else: Vec<N>,
+}
+
+/// Payload for [`Node::Match`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MatchNode<N> {
+    pub subject: ExprLoc,
+    pub cases: Vec<MatchCase<N>>,
+    pub position: CodeRange,
+}
+
+/// Payload for [`Node::With`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WithNode<N> {
+    pub context: ExprLoc,
+    pub target: Option<UnpackTarget>,
+    pub body: Vec<N>,
+    pub position: CodeRange,
+}
+
+/// Payload for [`Node::ImportFrom`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImportFromNode {
+    pub module_name: StringId,
+    pub submodules: Vec<Submodule>,
+    pub names: Vec<(StringId, Identifier)>,
+    pub lazy: bool,
+    pub position: CodeRange,
 }
 
 /// A prepared function definition with resolved names and scope information.

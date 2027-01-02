@@ -1,6 +1,7 @@
 use std::{borrow::Cow, cmp::Ordering, fmt, iter, mem};
 
 use ahash::AHashSet;
+use memchr::memmem;
 use monty_types::{FormatComplex, FormatFloat, MontyException, StackFrame, StringRepr, bytes_repr};
 use num_bigint::BigInt;
 use num_traits::{Num, ToPrimitive};
@@ -20,8 +21,11 @@ use crate::{
     args::{ArgExprs, CallArg, CallKwarg, Kwarg},
     exception_private::{ExcType, ExcTypeExt, ExceptionRaise, RunError, SimpleException},
     expressions::{
-        AssignTarget, Callable, CmpOperator, Comprehension, DictItem, Expr, ExprLoc, Identifier, ImportName, Literal,
-        MatchCase, Node, Operator, Pattern, SequenceItem, Submodule, UnpackTarget,
+        AssertNode, AssignTarget, AttrAssignNode, AttrOpAssignNode, CallExpr, Callable, ChainAssignNode, ChainCmpExpr,
+        ClassDef, CmpOperator, Comprehension, DictCompExpr, DictItem, Expr, ExprLoc, ForNode, Identifier, IfNode,
+        ImportFromNode, ImportName, Literal, MatchCase, MatchNode, NamedExpr, Node, Operator, Pattern, RaiseNode,
+        RawGeneratorExpr, RawLambda, SequenceItem, SingleCompExpr, Submodule, SubscriptAssignNode,
+        SubscriptOpAssignNode, UnpackAssignNode, UnpackTarget, WhileNode, WithNode,
     },
     fstring::{ConversionFlag, FStringPart, FormatSpec, ParsedFormatSpec, encode_format_spec},
     intern::{CompileInterns, StringId},
@@ -255,12 +259,18 @@ pub(crate) fn parse_module_with_filename_id(
     }
     let parsed = parsed.try_into_module().expect("module mode parses to a module");
     // Harvested before `into_syntax` drops the token stream.
-    let class_keyword_offsets = parsed
-        .tokens()
-        .iter()
-        .filter(|token| token.kind() == TokenKind::Class)
-        .map(Ranged::start)
-        .collect();
+    // `class_keyword_offsets` is only consulted for decorated `class` statements,
+    // so skip scanning the token stream when the source has no `class` token.
+    let class_keyword_offsets = if memmem::find(code.as_bytes(), b"class").is_some() {
+        parsed
+            .tokens()
+            .iter()
+            .filter(|token| token.kind() == TokenKind::Class)
+            .map(Ranged::start)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut parser = Parser::new(code, filename_id, interner, class_keyword_offsets, future_annotations);
     let nodes = parser.parse_statements(parsed.into_syntax().body)?;
     Ok(ParsedModule {
@@ -581,7 +591,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     let test = self.parse_expression(test)?;
                     let body = self.parse_statements(clause.body)?;
                     let or_else = tail;
-                    tail = vec![Node::If { test, body, or_else }];
+                    tail = vec![Node::If(Box::new(IfNode { test, body, or_else }))];
                     self.depth_remaining += 1;
                 }
                 None => {
@@ -618,11 +628,11 @@ impl<'a, 'i> Parser<'a, 'i> {
             .into_iter()
             .map(|case| self.parse_match_case(case))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Node::Match {
+        Ok(Node::Match(Box::new(MatchNode {
             subject,
             cases,
             position,
-        })
+        })))
     }
 
     /// Parses one `case PATTERN [if GUARD]:` clause.
@@ -791,6 +801,139 @@ impl<'a, 'i> Parser<'a, 'i> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn parse_aug_assign(&mut self, assign: ast::StmtAugAssign) -> Result<ParseNode, ParseError> {
+        let ast::StmtAugAssign { target, op, value, .. } = assign;
+        let op = convert_op(op);
+        let value = self.parse_expression(*value)?;
+        match *target {
+            AstExpr::Subscript(ast::ExprSubscript {
+                value: object,
+                slice,
+                range,
+                ..
+            }) => Ok(Node::SubscriptOpAssign(Box::new(SubscriptOpAssignNode {
+                target: self.parse_expression(*object)?,
+                index: self.parse_expression(*slice)?,
+                op,
+                value,
+                target_position: self.convert_range(range),
+            }))),
+            AstExpr::Attribute(ast::ExprAttribute {
+                value: object,
+                attr,
+                range,
+                ..
+            }) => Ok(Node::AttrOpAssign(Box::new(AttrOpAssignNode {
+                object: self.parse_expression(*object)?,
+                attr: self.interner.intern(attr.id()),
+                op,
+                value,
+                target_position: self.convert_range(range),
+            }))),
+            other => Ok(Node::OpAssign {
+                target: self.parse_identifier(other)?,
+                op,
+                value,
+            }),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_for_stmt(&mut self, for_stmt: ast::StmtFor) -> Result<ParseNode, ParseError> {
+        let ast::StmtFor {
+            is_async,
+            target,
+            iter,
+            body,
+            orelse,
+            range,
+            ..
+        } = for_stmt;
+        if is_async {
+            return Err(ParseError::not_implemented(
+                "async for loops",
+                self.convert_range(range),
+            ));
+        }
+        Ok(Node::For(Box::new(ForNode {
+            target: self.parse_unpack_target_root(*target)?,
+            iter: self.parse_expression(*iter)?,
+            body: self.parse_statements(body)?,
+            or_else: self.parse_statements(orelse)?,
+        })))
+    }
+
+    #[inline(never)]
+    fn parse_with_stmt(&mut self, with_stmt: ast::StmtWith) -> Result<ParseNode, ParseError> {
+        let ast::StmtWith {
+            is_async,
+            items,
+            body,
+            range,
+            ..
+        } = with_stmt;
+        if is_async {
+            return Err(ParseError::not_implemented(
+                "async context managers (async with)",
+                self.convert_range(range),
+            ));
+        }
+        if items.is_empty() {
+            return Err(ParseError::syntax(
+                "with statement requires at least one context manager",
+                self.convert_range(range),
+            ));
+        }
+        // Multi-item `with a() as x, b() as y:` is desugared into nested
+        // `with` blocks at parse time: the outer `with` runs `a()` and
+        // wraps an inner `with` running `b()`, which wraps the user body.
+        // CPython evaluates context exprs left-to-right and exits them
+        // right-to-left, which is exactly the nested-block semantics —
+        // so the lowering is faithful and avoids needing multi-context
+        // support in the compiler / VM.
+        let position = self.convert_range(range);
+        let outer_budget = self.depth_remaining;
+        // The body sits beneath every synthetic `With` node.
+        for _ in 1..items.len() {
+            self.decr_depth_remaining(|| range)?;
+        }
+        let item_budgets = (self.depth_remaining..=outer_budget).rev();
+        let body = self.parse_statements(body)?;
+        let mut parsed_items: Vec<(ExprLoc, Option<UnpackTarget>)> = items
+            .into_iter()
+            .zip(item_budgets)
+            .map(|(item, item_budget)| -> Result<_, ParseError> {
+                self.depth_remaining = item_budget;
+                let context = self.parse_expression(item.context_expr)?;
+                let target = match item.optional_vars {
+                    Some(expr) => Some(self.parse_unpack_target_root(*expr)?),
+                    None => None,
+                };
+                Ok((context, target))
+            })
+            .collect::<Result<_, _>>()?;
+        self.depth_remaining = outer_budget;
+
+        // Fold from the body out to the first context manager.
+        let (last_context, last_target) = parsed_items.pop().expect("checked non-empty above");
+        let mut node = Node::With(Box::new(WithNode {
+            context: last_context,
+            target: last_target,
+            body,
+            position,
+        }));
+        while let Some((context, target)) = parsed_items.pop() {
+            node = Node::With(Box::new(WithNode {
+                context,
+                target,
+                body: vec![node],
+                position,
+            }));
+        }
+        Ok(node)
+    }
+
     fn parse_statement(&mut self, statement: Stmt) -> Result<ParseNode, ParseError> {
         self.decr_depth_remaining(|| statement.range())?;
         let result = self.parse_statement_impl(statement);
@@ -802,7 +945,10 @@ impl<'a, 'i> Parser<'a, 'i> {
         match statement {
             Stmt::FunctionDef(function) => {
                 let (def, decorators) = self.parse_function_def(function)?;
-                Ok(Node::FunctionDef { def, decorators })
+                Ok(Node::FunctionDef {
+                    def: Box::new(def),
+                    decorators,
+                })
             }
             Stmt::ClassDef(c) => self.parse_class_def(c),
             Stmt::Return(ast::StmtReturn { value, .. }) => Ok(Node::Return(match value {
@@ -833,41 +979,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     _ => self.parse_chained_assignment(targets, *value),
                 }
             }
-            Stmt::AugAssign(ast::StmtAugAssign { target, op, value, .. }) => {
-                let op = convert_op(op);
-                let value = self.parse_expression(*value)?;
-                match *target {
-                    AstExpr::Subscript(ast::ExprSubscript {
-                        value: object,
-                        slice,
-                        range,
-                        ..
-                    }) => Ok(Node::SubscriptOpAssign {
-                        target: self.parse_expression(*object)?,
-                        index: self.parse_expression(*slice)?,
-                        op,
-                        value,
-                        target_position: self.convert_range(range),
-                    }),
-                    AstExpr::Attribute(ast::ExprAttribute {
-                        value: object,
-                        attr,
-                        range,
-                        ..
-                    }) => Ok(Node::AttrOpAssign {
-                        object: self.parse_expression(*object)?,
-                        attr: self.interner.intern(attr.id()),
-                        op,
-                        value,
-                        target_position: self.convert_range(range),
-                    }),
-                    other => Ok(Node::OpAssign {
-                        target: self.parse_identifier(other)?,
-                        op,
-                        value,
-                    }),
-                }
-            }
+            Stmt::AugAssign(assign) => self.parse_aug_assign(assign),
             Stmt::AnnAssign(ast::StmtAnnAssign {
                 target,
                 annotation,
@@ -880,33 +992,12 @@ impl<'a, 'i> Parser<'a, 'i> {
                     None => Ok(Node::Pass),
                 }
             }
-            Stmt::For(ast::StmtFor {
-                is_async,
-                target,
-                iter,
-                body,
-                orelse,
-                range,
-                ..
-            }) => {
-                if is_async {
-                    return Err(ParseError::not_implemented(
-                        "async for loops",
-                        self.convert_range(range),
-                    ));
-                }
-                Ok(Node::For {
-                    target: self.parse_unpack_target_root(*target)?,
-                    iter: self.parse_expression(*iter)?,
-                    body: self.parse_statements(body)?,
-                    or_else: self.parse_statements(orelse)?,
-                })
-            }
-            Stmt::While(ast::StmtWhile { test, body, orelse, .. }) => Ok(Node::While {
+            Stmt::For(for_stmt) => self.parse_for_stmt(for_stmt),
+            Stmt::While(ast::StmtWhile { test, body, orelse, .. }) => Ok(Node::While(Box::new(WhileNode {
                 test: self.parse_expression(*test)?,
                 body: self.parse_statements(body)?,
                 or_else: self.parse_statements(orelse)?,
-            }),
+            }))),
             Stmt::If(ast::StmtIf {
                 test,
                 body,
@@ -916,75 +1007,9 @@ impl<'a, 'i> Parser<'a, 'i> {
                 let test = self.parse_expression(*test)?;
                 let body = self.parse_statements(body)?;
                 let or_else = self.parse_elif_else_clauses(elif_else_clauses)?;
-                Ok(Node::If { test, body, or_else })
+                Ok(Node::If(Box::new(IfNode { test, body, or_else })))
             }
-            Stmt::With(ast::StmtWith {
-                is_async,
-                items,
-                body,
-                range,
-                ..
-            }) => {
-                if is_async {
-                    return Err(ParseError::not_implemented(
-                        "async context managers (async with)",
-                        self.convert_range(range),
-                    ));
-                }
-                if items.is_empty() {
-                    return Err(ParseError::syntax(
-                        "with statement requires at least one context manager",
-                        self.convert_range(range),
-                    ));
-                }
-                // Multi-item `with a() as x, b() as y:` is desugared into nested
-                // `with` blocks at parse time: the outer `with` runs `a()` and
-                // wraps an inner `with` running `b()`, which wraps the user body.
-                // CPython evaluates context exprs left-to-right and exits them
-                // right-to-left, which is exactly the nested-block semantics —
-                // so the lowering is faithful and avoids needing multi-context
-                // support in the compiler / VM.
-                let position = self.convert_range(range);
-                let outer_budget = self.depth_remaining;
-                // The body sits beneath every synthetic `With` node.
-                for _ in 1..items.len() {
-                    self.decr_depth_remaining(|| range)?;
-                }
-                let item_budgets = (self.depth_remaining..=outer_budget).rev();
-                let body = self.parse_statements(body)?;
-                let mut parsed_items: Vec<(ExprLoc, Option<UnpackTarget>)> = items
-                    .into_iter()
-                    .zip(item_budgets)
-                    .map(|(item, item_budget)| -> Result<_, ParseError> {
-                        self.depth_remaining = item_budget;
-                        let context = self.parse_expression(item.context_expr)?;
-                        let target = match item.optional_vars {
-                            Some(expr) => Some(self.parse_unpack_target_root(*expr)?),
-                            None => None,
-                        };
-                        Ok((context, target))
-                    })
-                    .collect::<Result<_, _>>()?;
-                self.depth_remaining = outer_budget;
-
-                // Fold from the body out to the first context manager.
-                let (last_context, last_target) = parsed_items.pop().expect("checked non-empty above");
-                let mut node = Node::With {
-                    context: last_context,
-                    target: last_target,
-                    body,
-                    position,
-                };
-                while let Some((context, target)) = parsed_items.pop() {
-                    node = Node::With {
-                        context,
-                        target,
-                        body: vec![node],
-                        position,
-                    };
-                }
-                Ok(node)
-            }
+            Stmt::With(with_stmt) => self.parse_with_stmt(with_stmt),
             Stmt::Match(m) => self.parse_match(m),
             Stmt::Raise(ast::StmtRaise { exc, cause, .. }) => {
                 let exc = match exc {
@@ -995,7 +1020,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     Some(expr) => Some(self.parse_expression(*expr)?),
                     None => None,
                 };
-                Ok(Node::Raise { exc, cause })
+                Ok(Node::Raise(Box::new(RaiseNode { exc, cause })))
             }
             Stmt::Try(ast::StmtTry {
                 body,
@@ -1021,12 +1046,12 @@ impl<'a, 'i> Parser<'a, 'i> {
                     let or_else = self.parse_statements(orelse)?;
                     let finally = self.parse_statements(finalbody)?;
                     self.in_try = outer_try;
-                    Ok(Node::Try(Try {
+                    Ok(Node::Try(Box::new(Try {
                         body,
                         handlers,
                         or_else,
                         finally,
-                    }))
+                    })))
                 }
             }
             Stmt::Assert(ast::StmtAssert { test, msg, .. }) => {
@@ -1035,7 +1060,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     Some(m) => Some(self.parse_expression(*m)?),
                     None => None,
                 };
-                Ok(Node::Assert { test, msg })
+                Ok(Node::Assert(Box::new(AssertNode { test, msg })))
             }
             Stmt::Import(ast::StmtImport {
                 names, is_lazy, range, ..
@@ -1163,13 +1188,13 @@ impl<'a, 'i> Parser<'a, 'i> {
                         Ok((name, binding))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Node::ImportFrom {
+                Ok(Node::ImportFrom(Box::new(ImportFromNode {
                     module_name,
                     submodules,
                     names,
                     lazy: is_lazy,
                     position,
-                })
+                })))
             }
             Stmt::Global(ast::StmtGlobal { names, range, .. }) => {
                 let names: Vec<StringId> = names
@@ -1454,16 +1479,16 @@ impl<'a, 'i> Parser<'a, 'i> {
                 right: Box::new(ExprLoc::new(position, Expr::Literal(Literal::Int(2)))),
             },
         );
-        let raise = Node::Raise {
+        let raise = Node::Raise(Box::new(RaiseNode {
             exc: Some(name(self, "NotImplementedError")),
             cause: None,
-        };
+        }));
         let body = vec![
-            Node::If {
+            Node::If(Box::new(IfNode {
                 test,
                 body: vec![raise],
                 or_else: Vec::new(),
-            },
+            })),
             Node::Return(Some(ExprLoc::new(position, Expr::Dict(items)))),
         ];
         Ok(RawFunctionDef {
@@ -1621,7 +1646,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     }
                     let (method, decorators) = self.parse_function_def(function)?;
                     body.push(Node::FunctionDef {
-                        def: method,
+                        def: Box::new(method),
                         decorators,
                     });
                 }
@@ -1684,12 +1709,12 @@ impl<'a, 'i> Parser<'a, 'i> {
                                 let target_position = self.convert_range(range);
                                 let target = Identifier::new(target.name_id, target_position);
                                 let value = self.parse_annotation(*annotation)?;
-                                body.push(Node::SubscriptAssign {
+                                body.push(Node::SubscriptAssign(Box::new(SubscriptAssignNode {
                                     target: ExprLoc::new(target_position, Expr::Name(target)),
                                     index: ExprLoc::new(ident.position, Expr::Literal(Literal::Str(ident.name_id))),
                                     value,
                                     target_position,
-                                });
+                                })));
                             } else {
                                 self.check_annotation(&annotation)?;
                             }
@@ -1766,7 +1791,7 @@ impl<'a, 'i> Parser<'a, 'i> {
             let annotate_id = self.interner.intern("__annotate_func__");
             let def = self.synthesize_annotate(annotations, annotate_id, name.name_id, position)?;
             body.push(Node::FunctionDef {
-                def,
+                def: Box::new(def),
                 decorators: Vec::new(),
             });
         }
@@ -1784,14 +1809,14 @@ impl<'a, 'i> Parser<'a, 'i> {
             doc: None,
         };
 
-        Ok(Node::ClassDef {
+        Ok(Node::ClassDef(Box::new(ClassDef {
             name,
             bases,
             keywords,
             body,
             decorators,
             position,
-        })
+        })))
     }
 
     /// The range of a `class` statement from the `class` keyword, excluding
@@ -1881,8 +1906,14 @@ impl<'a, 'i> Parser<'a, 'i> {
     /// attribute assignments (`obj.attr = value`), and tuple/list unpacking (`a, b = value`).
     fn parse_assignment(&mut self, lhs: AstExpr, rhs: AstExpr) -> Result<ParseNode, ParseError> {
         // Parse the target first so sub-expression evaluation order (container, index, ...)
-        // stays consistent with per-shape parsing done before the refactor.
-        let target = self.parse_assign_target(lhs)?;
+        // Fast path for plain `name = rhs` assignments: avoids constructing and
+        // moving a large `AssignTarget` through `parse_assign_target`.
+        if let AstExpr::Name(ast::ExprName { id, range, .. }) = lhs {
+            let target = self.identifier(&id, range);
+            let object = self.parse_expression(rhs)?;
+            return Ok(Node::Assign { target, object });
+        }
+        let target = self.parse_assign_target_slow(lhs)?;
         let rhs = self.parse_expression(rhs)?;
         let node = match target {
             AssignTarget::Name(target) => Node::Assign { target, object: rhs },
@@ -1890,30 +1921,30 @@ impl<'a, 'i> Parser<'a, 'i> {
                 target,
                 index,
                 target_position,
-            } => Node::SubscriptAssign {
+            } => Node::SubscriptAssign(Box::new(SubscriptAssignNode {
                 target,
                 index,
                 value: rhs,
                 target_position,
-            },
+            })),
             AssignTarget::Attr {
                 object,
                 attr,
                 target_position,
-            } => Node::AttrAssign {
+            } => Node::AttrAssign(Box::new(AttrAssignNode {
                 object,
                 attr,
                 target_position,
                 value: rhs,
-            },
+            })),
             AssignTarget::Unpack {
                 targets,
                 targets_position,
-            } => Node::UnpackAssign {
+            } => Node::UnpackAssign(Box::new(UnpackAssignNode {
                 targets,
                 targets_position,
                 object: rhs,
-            },
+            })),
         };
         Ok(node)
     }
@@ -1930,20 +1961,14 @@ impl<'a, 'i> Parser<'a, 'i> {
             .map(|t| self.parse_assign_target(t))
             .collect::<Result<Vec<_>, _>>()?;
         let object = self.parse_expression(rhs)?;
-        Ok(Node::ChainAssign {
+        Ok(Node::ChainAssign(Box::new(ChainAssignNode {
             targets: parsed_targets,
             object,
-        })
+        })))
     }
 
-    /// Parses a single assignment target expression into an `AssignTarget`.
-    ///
-    /// Central dispatch for assignment-target shapes, shared by `parse_assignment`
-    /// (for single-target and annotation-driven assignments) and
-    /// `parse_chained_assignment` (for `a = b = value`). Keeping shape dispatch in one
-    /// place means adding a new target form only requires updating this function and
-    /// its downstream consumers (prepare and compiler).
-    fn parse_assign_target(&mut self, lhs: AstExpr) -> Result<AssignTarget, ParseError> {
+    #[inline(never)]
+    fn parse_assign_target_slow(&mut self, lhs: AstExpr) -> Result<AssignTarget, ParseError> {
         match lhs {
             AstExpr::Subscript(ast::ExprSubscript {
                 value, slice, range, ..
@@ -1974,6 +1999,11 @@ impl<'a, 'i> Parser<'a, 'i> {
         }
     }
 
+    /// Parses a single assignment target expression into an `AssignTarget`.
+    fn parse_assign_target(&mut self, lhs: AstExpr) -> Result<AssignTarget, ParseError> {
+        self.parse_assign_target_slow(lhs)
+    }
+
     /// Parses an expression from the ruff AST into Monty's ExprLoc representation.
     ///
     /// Includes depth tracking to prevent stack overflow from deeply nested structures.
@@ -1987,42 +2017,7 @@ impl<'a, 'i> Parser<'a, 'i> {
 
     fn parse_expression_impl(&mut self, expression: AstExpr) -> Result<ExprLoc, ParseError> {
         match expression {
-            AstExpr::BoolOp(ast::ExprBoolOp { op, values, range, .. }) => {
-                // Handle chained boolean operations like `a and b and c` by right-folding
-                // into nested binary operations: `a and (b and c)`.
-                //
-                // Ruff hands the operands over as a flat `Vec`, but the fold
-                // produces a right-nested `Expr::Op` tree that the prepare and
-                // compile phases walk recursively. Count each fold step against
-                // the same depth budget that bounds explicitly nested source so
-                // a long flat chain cannot overflow the host's native stack
-                // downstream. The budget is restored once the fold completes.
-                let rust_op = convert_bool_op(op);
-                let position = self.convert_range(range);
-                let mut values_iter = values.into_iter().rev();
-
-                // Start with the rightmost value
-                let last_value = values_iter.next().expect("Expected at least one value in boolean op");
-                let mut result = self.parse_expression(last_value)?;
-
-                // Fold from right to left
-                let mut levels: u16 = 0;
-                for value in values_iter {
-                    self.decr_depth_remaining(|| value.range())?;
-                    levels += 1;
-                    let left = Box::new(self.parse_expression(value)?);
-                    result = ExprLoc::new(
-                        position,
-                        Expr::Op {
-                            left,
-                            op: rust_op.clone(),
-                            right: Box::new(result),
-                        },
-                    );
-                }
-                self.depth_remaining += levels;
-                Ok(result)
-            }
+            AstExpr::BoolOp(bool_op) => self.parse_bool_op(bool_op),
             AstExpr::Named(ast::ExprNamed {
                 target, value, range, ..
             }) => {
@@ -2036,10 +2031,10 @@ impl<'a, 'i> Parser<'a, 'i> {
                 let value_expr = self.parse_expression(*value)?;
                 Ok(ExprLoc::new(
                     self.convert_range(range),
-                    Expr::Named {
+                    Expr::Named(Box::new(NamedExpr {
                         target: target_ident,
                         value: Box::new(value_expr),
-                    },
+                    })),
                 ))
             }
             AstExpr::BinOp(ast::ExprBinOp {
@@ -2074,63 +2069,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     Ok(ExprLoc::new(self.convert_range(range), Expr::UnaryInvert(operand)))
                 }
             },
-            AstExpr::Lambda(ast::ExprLambda {
-                parameters,
-                body,
-                range,
-                ..
-            }) => {
-                let position = self.convert_range(range);
-
-                // Intern the lambda name
-                let name_id = self.interner.intern("<lambda>");
-
-                // Parse lambda parameters (similar to function parameters)
-                let signature = if let Some(params) = parameters {
-                    // Parse positional-only parameters (before /)
-                    let pos_args = self.parse_params_with_defaults(&params.posonlyargs)?;
-
-                    // Parse positional-or-keyword parameters
-                    let args = self.parse_params_with_defaults(&params.args)?;
-
-                    // Parse *args
-                    let var_args = params.vararg.as_ref().map(|p| self.interner.intern(&p.name.id));
-
-                    // Parse keyword-only parameters (after * or *args)
-                    let kwargs = self.parse_params_with_defaults(&params.kwonlyargs)?;
-
-                    // Parse **kwargs
-                    let var_kwargs = params.kwarg.as_ref().map(|p| self.interner.intern(&p.name.id));
-
-                    ParsedSignature {
-                        pos_args,
-                        args,
-                        var_args,
-                        kwargs,
-                        var_kwargs,
-                    }
-                } else {
-                    // No parameters (e.g., `lambda: 42`)
-                    ParsedSignature::default()
-                };
-
-                // Parse the body expression; `lambda: (yield)` is a generator.
-                let qualname_prefix = self.current_qualname_prefix(position)?;
-                let (body, is_generator) = self.in_qualname_scope(name_id, true, |parser| {
-                    parser.in_function_scope(false, |parser| parser.parse_expression(*body))
-                })?;
-
-                Ok(ExprLoc::new(
-                    position,
-                    Expr::LambdaRaw {
-                        name_id,
-                        qualname_prefix,
-                        signature,
-                        body: Box::new(body),
-                        is_generator,
-                    },
-                ))
-            }
+            AstExpr::Lambda(lambda) => self.parse_lambda_expr(lambda),
             AstExpr::If(ast::ExprIf {
                 test,
                 body,
@@ -2145,23 +2084,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     orelse: Box::new(self.parse_expression(*orelse)?),
                 },
             )),
-            AstExpr::Dict(ast::ExprDict { items, range, .. }) => {
-                let position = self.convert_range(range);
-                let mut dict_items = Vec::new();
-                for ast::DictItem { key, value } in items {
-                    // key is Option<Expr> - None represents ** unpacking (PEP 448)
-                    if let Some(key_expr_ast) = key {
-                        let key_expr = self.parse_expression(key_expr_ast)?;
-                        let value_expr = self.parse_expression(value)?;
-                        dict_items.push(DictItem::Pair(key_expr, value_expr));
-                    } else {
-                        // **expr unpack in a dict literal: later keys silently win
-                        let unpack_expr = self.parse_expression(value)?;
-                        dict_items.push(DictItem::Unpack(unpack_expr));
-                    }
-                }
-                Ok(ExprLoc::new(position, Expr::Dict(dict_items)))
-            }
+            AstExpr::Dict(dict) => self.parse_dict_expr(dict),
             AstExpr::Set(ast::ExprSet { elts, range, .. }) => {
                 let mut items = Vec::new();
                 for e in elts {
@@ -2169,84 +2092,10 @@ impl<'a, 'i> Parser<'a, 'i> {
                 }
                 Ok(ExprLoc::new(self.convert_range(range), Expr::Set(items)))
             }
-            AstExpr::ListComp(ast::ExprListComp {
-                elt, generators, range, ..
-            }) => {
-                self.reject_starred_comprehension(&elt)?;
-                let scope = YieldScope::Comprehension("list comprehension");
-                let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
-                let generators = self.parse_comprehension_generators(generators, scope)?;
-                Ok(ExprLoc::new(
-                    self.convert_range(range),
-                    Expr::ListComp {
-                        elt,
-                        generators,
-                        captured_slots: Vec::new(),
-                    },
-                ))
-            }
-            AstExpr::SetComp(ast::ExprSetComp {
-                elt, generators, range, ..
-            }) => {
-                self.reject_starred_comprehension(&elt)?;
-                let scope = YieldScope::Comprehension("set comprehension");
-                let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
-                let generators = self.parse_comprehension_generators(generators, scope)?;
-                Ok(ExprLoc::new(
-                    self.convert_range(range),
-                    Expr::SetComp {
-                        elt,
-                        generators,
-                        captured_slots: Vec::new(),
-                    },
-                ))
-            }
-            AstExpr::DictComp(ast::ExprDictComp {
-                key,
-                value,
-                generators,
-                range,
-                ..
-            }) => {
-                let key = key.ok_or_else(|| {
-                    ParseError::not_implemented("unpacking in comprehensions", self.convert_range(range))
-                })?;
-                let scope = YieldScope::Comprehension("dict comprehension");
-                let (key, value) = self.in_yield_scope(scope, |parser| {
-                    Ok((parser.parse_expression(*key)?, parser.parse_expression(*value)?))
-                })?;
-                let (key, value) = (Box::new(key), Box::new(value));
-                let generators = self.parse_comprehension_generators(generators, scope)?;
-                Ok(ExprLoc::new(
-                    self.convert_range(range),
-                    Expr::DictComp {
-                        key,
-                        value,
-                        generators,
-                        captured_slots: Vec::new(),
-                    },
-                ))
-            }
-            AstExpr::Generator(ast::ExprGenerator {
-                elt, generators, range, ..
-            }) => {
-                let name_id = self.interner.intern("<genexpr>");
-                self.interner.intern(".0");
-                self.reject_starred_comprehension(&elt)?;
-                let qualname_prefix = self.current_qualname_prefix(self.convert_range(range))?;
-                let scope = YieldScope::GeneratorExpression;
-                let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
-                let generators = self.parse_comprehension_generators(generators, scope)?;
-                Ok(ExprLoc::new(
-                    self.convert_range(range),
-                    Expr::GeneratorRaw {
-                        name_id,
-                        qualname_prefix,
-                        elt,
-                        generators,
-                    },
-                ))
-            }
+            AstExpr::ListComp(comp) => self.parse_list_comp(comp),
+            AstExpr::SetComp(comp) => self.parse_set_comp(comp),
+            AstExpr::DictComp(comp) => self.parse_dict_comp(comp),
+            AstExpr::Generator(gen_expr) => self.parse_generator_expr(gen_expr),
             AstExpr::Await(a) => {
                 if self.comprehension.in_generator {
                     return Err(ParseError::not_implemented(
@@ -2270,88 +2119,8 @@ impl<'a, 'i> Parser<'a, 'i> {
                 let value = self.parse_expression(*y.value)?;
                 Ok(ExprLoc::new(position, Expr::YieldFrom(Box::new(value))))
             }
-            AstExpr::Compare(ast::ExprCompare {
-                ops, operands, range, ..
-            }) => {
-                let position = self.convert_range(range);
-                let ops_vec = ops.into_vec();
-                // `operands` holds every operand in source order, leftmost first.
-                let mut operands = operands.into_vec().into_iter();
-                let left = operands.next().expect("a comparison has a left operand");
-                let comparators_vec: Vec<AstExpr> = operands.collect();
-
-                // Simple case: single comparison (most common)
-                if ops_vec.len() == 1 {
-                    return Ok(ExprLoc::new(
-                        position,
-                        Expr::CmpOp {
-                            left: Box::new(self.parse_expression(left)?),
-                            op: convert_compare_op(ops_vec.into_iter().next().unwrap()),
-                            right: Box::new(self.parse_expression(comparators_vec.into_iter().next().unwrap())?),
-                        },
-                    ));
-                }
-
-                // Chain comparison: transform to nested And expressions
-                self.parse_chain_comparison(left, ops_vec, comparators_vec, position)
-            }
-            AstExpr::Call(call) => {
-                let position = self.convert_range(call.range());
-                let ast::ExprCall { func, arguments, .. } = call;
-                let ast::Arguments { args, keywords, .. } = arguments;
-                let keywords_vec: Vec<_> = keywords.into_iter().collect();
-                self.check_repeated_keywords(&keywords_vec)?;
-
-                // Detect whether we need the generalized path (PEP 448):
-                // - multiple *args unpacks, OR
-                // - positional argument after *args, OR
-                // - multiple **kwargs unpacks
-                let needs_generalized = Self::needs_generalized_call(&args, &keywords_vec);
-
-                let args = if needs_generalized {
-                    self.parse_generalized_call_args(args, keywords_vec)?
-                } else {
-                    self.parse_simple_call_args(args, keywords_vec)?
-                };
-                match *func {
-                    AstExpr::Name(ast::ExprName { id, range, .. }) => {
-                        // Always create Callable::Name — builtin resolution happens in
-                        // the prepare phase with scope awareness, so local assignments
-                        // can shadow builtins.
-                        let ident = self.identifier(&id, range);
-                        let callable = Callable::Name(ident);
-                        Ok(ExprLoc::new(
-                            position,
-                            Expr::Call {
-                                callable,
-                                args: Box::new(args),
-                            },
-                        ))
-                    }
-                    AstExpr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
-                        let object = Box::new(self.parse_expression(*value)?);
-                        Ok(ExprLoc::new(
-                            position,
-                            Expr::AttrCall {
-                                object,
-                                attr: self.interner.intern(attr.id()),
-                                args: Box::new(args),
-                            },
-                        ))
-                    }
-                    other => {
-                        // Handle arbitrary expression as callable (e.g., lambda calls)
-                        let callable = Box::new(self.parse_expression(other)?);
-                        Ok(ExprLoc::new(
-                            position,
-                            Expr::IndirectCall {
-                                callable,
-                                args: Box::new(args),
-                            },
-                        ))
-                    }
-                }
-            }
+            AstExpr::Compare(cmp) => self.parse_compare_expr(cmp),
+            AstExpr::Call(call) => self.parse_call_expr(call),
             AstExpr::FString(ast::ExprFString { value, range, .. }) => self.parse_fstring(&value, range),
             AstExpr::TString(t) => Err(ParseError::not_implemented(
                 "template strings (t-strings)",
@@ -2486,6 +2255,261 @@ impl<'a, 'i> Parser<'a, 'i> {
             Ok(SequenceItem::Unpack(self.parse_expression(*value)?))
         } else {
             Ok(SequenceItem::Value(self.parse_expression(expr)?))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_bool_op(&mut self, bool_op: ast::ExprBoolOp) -> Result<ExprLoc, ParseError> {
+        let ast::ExprBoolOp { op, values, range, .. } = bool_op;
+        let rust_op = convert_bool_op(op);
+        let position = self.convert_range(range);
+        let mut values_iter = values.into_iter().rev();
+
+        let last_value = values_iter.next().expect("Expected at least one value in boolean op");
+        let mut result = self.parse_expression(last_value)?;
+
+        let mut levels: u16 = 0;
+        for value in values_iter {
+            self.decr_depth_remaining(|| value.range())?;
+            levels += 1;
+            let left = Box::new(self.parse_expression(value)?);
+            result = ExprLoc::new(
+                position,
+                Expr::Op {
+                    left,
+                    op: rust_op.clone(),
+                    right: Box::new(result),
+                },
+            );
+        }
+        self.depth_remaining += levels;
+        Ok(result)
+    }
+
+    #[inline(never)]
+    fn parse_lambda_expr(&mut self, lambda: ast::ExprLambda) -> Result<ExprLoc, ParseError> {
+        let ast::ExprLambda {
+            parameters,
+            body,
+            range,
+            ..
+        } = lambda;
+        let position = self.convert_range(range);
+        let name_id = self.interner.intern("<lambda>");
+
+        let signature = if let Some(params) = parameters {
+            let pos_args = self.parse_params_with_defaults(&params.posonlyargs)?;
+            let args = self.parse_params_with_defaults(&params.args)?;
+            let var_args = params.vararg.as_ref().map(|p| self.interner.intern(&p.name.id));
+            let kwargs = self.parse_params_with_defaults(&params.kwonlyargs)?;
+            let var_kwargs = params.kwarg.as_ref().map(|p| self.interner.intern(&p.name.id));
+            ParsedSignature {
+                pos_args,
+                args,
+                var_args,
+                kwargs,
+                var_kwargs,
+            }
+        } else {
+            ParsedSignature::default()
+        };
+
+        let qualname_prefix = self.current_qualname_prefix(position)?;
+        let (body, is_generator) = self.in_qualname_scope(name_id, true, |parser| {
+            parser.in_function_scope(false, |parser| parser.parse_expression(*body))
+        })?;
+
+        Ok(ExprLoc::new(
+            position,
+            Expr::LambdaRaw(Box::new(RawLambda {
+                name_id,
+                qualname_prefix,
+                signature,
+                body: Box::new(body),
+                is_generator,
+            })),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_dict_expr(&mut self, dict: ast::ExprDict) -> Result<ExprLoc, ParseError> {
+        let ast::ExprDict { items, range, .. } = dict;
+        let position = self.convert_range(range);
+        let mut dict_items = Vec::new();
+        for ast::DictItem { key, value } in items {
+            if let Some(key_expr_ast) = key {
+                let key_expr = self.parse_expression(key_expr_ast)?;
+                let value_expr = self.parse_expression(value)?;
+                dict_items.push(DictItem::Pair(key_expr, value_expr));
+            } else {
+                let unpack_expr = self.parse_expression(value)?;
+                dict_items.push(DictItem::Unpack(unpack_expr));
+            }
+        }
+        Ok(ExprLoc::new(position, Expr::Dict(dict_items)))
+    }
+
+    #[inline(never)]
+    fn parse_list_comp(&mut self, comp: ast::ExprListComp) -> Result<ExprLoc, ParseError> {
+        let ast::ExprListComp {
+            elt, generators, range, ..
+        } = comp;
+        self.reject_starred_comprehension(&elt)?;
+        let scope = YieldScope::Comprehension("list comprehension");
+        let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
+        let generators = self.parse_comprehension_generators(generators, scope)?;
+        Ok(ExprLoc::new(
+            self.convert_range(range),
+            Expr::ListComp(Box::new(SingleCompExpr {
+                elt,
+                generators,
+                captured_slots: Vec::new(),
+            })),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_set_comp(&mut self, comp: ast::ExprSetComp) -> Result<ExprLoc, ParseError> {
+        let ast::ExprSetComp {
+            elt, generators, range, ..
+        } = comp;
+        self.reject_starred_comprehension(&elt)?;
+        let scope = YieldScope::Comprehension("set comprehension");
+        let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
+        let generators = self.parse_comprehension_generators(generators, scope)?;
+        Ok(ExprLoc::new(
+            self.convert_range(range),
+            Expr::SetComp(Box::new(SingleCompExpr {
+                elt,
+                generators,
+                captured_slots: Vec::new(),
+            })),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_dict_comp(&mut self, comp: ast::ExprDictComp) -> Result<ExprLoc, ParseError> {
+        let ast::ExprDictComp {
+            key,
+            value,
+            generators,
+            range,
+            ..
+        } = comp;
+        let key =
+            key.ok_or_else(|| ParseError::not_implemented("unpacking in comprehensions", self.convert_range(range)))?;
+        let scope = YieldScope::Comprehension("dict comprehension");
+        let (key, value) = self.in_yield_scope(scope, |parser| {
+            Ok((parser.parse_expression(*key)?, parser.parse_expression(*value)?))
+        })?;
+        let (key, value) = (Box::new(key), Box::new(value));
+        let generators = self.parse_comprehension_generators(generators, scope)?;
+        Ok(ExprLoc::new(
+            self.convert_range(range),
+            Expr::DictComp(Box::new(DictCompExpr {
+                key,
+                value,
+                generators,
+                captured_slots: Vec::new(),
+            })),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_generator_expr(&mut self, gen_expr: ast::ExprGenerator) -> Result<ExprLoc, ParseError> {
+        let ast::ExprGenerator {
+            elt, generators, range, ..
+        } = gen_expr;
+        let name_id = self.interner.intern("<genexpr>");
+        self.interner.intern(".0");
+        self.reject_starred_comprehension(&elt)?;
+        let qualname_prefix = self.current_qualname_prefix(self.convert_range(range))?;
+        let scope = YieldScope::GeneratorExpression;
+        let elt = Box::new(self.in_yield_scope(scope, |parser| parser.parse_expression(*elt))?);
+        let generators = self.parse_comprehension_generators(generators, scope)?;
+        Ok(ExprLoc::new(
+            self.convert_range(range),
+            Expr::GeneratorRaw(Box::new(RawGeneratorExpr {
+                name_id,
+                qualname_prefix,
+                elt,
+                generators,
+            })),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_compare_expr(&mut self, cmp: ast::ExprCompare) -> Result<ExprLoc, ParseError> {
+        let ast::ExprCompare {
+            ops, operands, range, ..
+        } = cmp;
+        let position = self.convert_range(range);
+        let ops_vec = ops.into_vec();
+        let mut operands = operands.into_vec().into_iter();
+        let left = operands.next().expect("a comparison has a left operand");
+        let comparators_vec: Vec<AstExpr> = operands.collect();
+
+        if ops_vec.len() == 1 {
+            return Ok(ExprLoc::new(
+                position,
+                Expr::CmpOp {
+                    left: Box::new(self.parse_expression(left)?),
+                    op: convert_compare_op(ops_vec.into_iter().next().unwrap()),
+                    right: Box::new(self.parse_expression(comparators_vec.into_iter().next().unwrap())?),
+                },
+            ));
+        }
+
+        self.parse_chain_comparison(left, ops_vec, comparators_vec, position)
+    }
+
+    #[inline(never)]
+    fn parse_call_expr(&mut self, call: ast::ExprCall) -> Result<ExprLoc, ParseError> {
+        let position = self.convert_range(call.range());
+        let ast::ExprCall { func, arguments, .. } = call;
+        let ast::Arguments { args, keywords, .. } = arguments;
+        let keywords_vec: Vec<_> = keywords.into_iter().collect();
+        self.check_repeated_keywords(&keywords_vec)?;
+
+        let needs_generalized = Self::needs_generalized_call(&args, &keywords_vec);
+        let args = if needs_generalized {
+            self.parse_generalized_call_args(args, keywords_vec)?
+        } else {
+            self.parse_simple_call_args(args, keywords_vec)?
+        };
+        match *func {
+            AstExpr::Name(ast::ExprName { id, range, .. }) => {
+                let ident = self.identifier(&id, range);
+                let callable = Callable::Name(ident);
+                Ok(ExprLoc::new(
+                    position,
+                    Expr::Call(Box::new(CallExpr {
+                        callable,
+                        args: Box::new(args),
+                    })),
+                ))
+            }
+            AstExpr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
+                let object = Box::new(self.parse_expression(*value)?);
+                Ok(ExprLoc::new(
+                    position,
+                    Expr::AttrCall {
+                        object,
+                        attr: self.interner.intern(attr.id()),
+                        args: Box::new(args),
+                    },
+                ))
+            }
+            other => {
+                let callable = Box::new(self.parse_expression(other)?);
+                Ok(ExprLoc::new(
+                    position,
+                    Expr::IndirectCall {
+                        callable,
+                        args: Box::new(args),
+                    },
+                ))
+            }
         }
     }
 
@@ -2666,10 +2690,10 @@ impl<'a, 'i> Parser<'a, 'i> {
 
         Ok(ExprLoc::new(
             position,
-            Expr::ChainCmp {
+            Expr::ChainCmp(Box::new(ChainCmpExpr {
                 left: Box::new(left_expr),
                 comparisons,
-            },
+            })),
         ))
     }
 
@@ -3522,39 +3546,60 @@ impl fmt::Debug for CodeRange {
     }
 }
 
-/// Errors that can occur during parsing or preparation of Python code.
-#[derive(Debug, Clone)]
-pub enum ParseError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseErrorKind {
     /// Error in syntax
-    Syntax {
-        msg: Cow<'static, str>,
-        position: CodeRange,
-    },
+    Syntax,
     /// Missing feature from Monty, we hope to implement in the future.
     /// Message gets prefixed with "The monty syntax parser does not yet support ".
-    NotImplemented {
-        msg: Cow<'static, str>,
-        position: CodeRange,
-    },
+    NotImplemented,
 }
 
+#[derive(Debug, Clone)]
+struct ParseErrorInner {
+    kind: ParseErrorKind,
+    msg: Cow<'static, str>,
+    position: CodeRange,
+}
+
+/// Errors that can occur during parsing or preparation of Python code.
+///
+/// Boxed so `Result<T, ParseError>` stays compact (8-byte error with a `NonNull`
+/// niche) across every hot `?` in the parser and preparer; the allocation only
+/// happens on actual error paths.
+#[derive(Debug, Clone)]
+pub struct ParseError(Box<ParseErrorInner>);
+
 impl ParseError {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn not_implemented(msg: impl Into<Cow<'static, str>>, position: CodeRange) -> Self {
-        Self::NotImplemented {
+        Self(Box::new(ParseErrorInner {
+            kind: ParseErrorKind::NotImplemented,
             msg: msg.into(),
             position,
-        }
+        }))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn syntax(msg: impl Into<Cow<'static, str>>, position: CodeRange) -> Self {
-        Self::Syntax {
+        Self(Box::new(ParseErrorInner {
+            kind: ParseErrorKind::Syntax,
             msg: msg.into(),
             position,
-        }
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_syntax(&self) -> Option<(&str, CodeRange)> {
+        (self.0.kind == ParseErrorKind::Syntax).then_some((self.0.msg.as_ref(), self.0.position))
     }
 
     /// The `SyntaxError` for source nested past [`MAX_NESTING_DEPTH`], or
     /// parsed to an AST too deep to drop.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn too_deeply_nested(position: CodeRange) -> Self {
         Self::syntax("Source is too deeply nested", position)
     }
@@ -3567,9 +3612,10 @@ impl ParseError {
     /// Non-syntax errors keep a resolved snippet location, independent of the
     /// rejected compilation's intern IDs; propagation adds the caller's frames.
     pub(crate) fn into_run_error(self, source: &str) -> RunError {
-        match self {
-            Self::Syntax { msg, position } => syntax_error_in_snippet(&msg, position, source),
-            Self::NotImplemented { msg, position } => {
+        let ParseErrorInner { kind, msg, position } = *self.0;
+        match kind {
+            ParseErrorKind::Syntax => syntax_error_in_snippet(&msg, position, source),
+            ParseErrorKind::NotImplemented => {
                 ExcType::not_implemented(format!("The monty syntax parser does not yet support {msg}"))
                     .with_snippet_position(position, source)
                     .into()
@@ -3598,13 +3644,14 @@ impl ParseError {
     /// The exception type, message and the frame locating the error in `filename`.
     fn into_parts(self, filename: &str, source: &str) -> (ExcType, String, StackFrame) {
         let mut source_map = SourceMap::new(source);
-        match self {
-            Self::Syntax { msg, position } => (
+        let ParseErrorInner { kind, msg, position } = *self.0;
+        match kind {
+            ParseErrorKind::Syntax => (
                 ExcType::SyntaxError,
                 msg.into_owned(),
                 StackFrame::from_position_syntax_error(position, filename, &mut source_map),
             ),
-            Self::NotImplemented { msg, position } => (
+            ParseErrorKind::NotImplemented => (
                 ExcType::NotImplementedError,
                 format!("The monty syntax parser does not yet support {msg}"),
                 StackFrame::from_position(position, filename, &mut source_map),
@@ -3861,3 +3908,19 @@ mod parse_depth_tests;
 #[cfg(test)]
 #[path = "../tests/unit/source_length.rs"]
 mod source_length_tests;
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod ast_layout_tests {
+    use super::*;
+    use crate::expressions::PreparedNode;
+
+    #[test]
+    fn ast_nodes_and_parse_errors_stay_compact() {
+        assert!(size_of::<ParseError>() <= 8);
+        assert!(size_of::<Identifier>() <= 20);
+        assert!(size_of::<Expr>() <= 32);
+        assert!(size_of::<ExprLoc>() <= 48);
+        assert!(size_of::<ParseNode>() <= 80);
+        assert!(size_of::<PreparedNode>() <= 80);
+    }
+}
