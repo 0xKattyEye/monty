@@ -175,7 +175,7 @@ if sys.platform != 'win32':
     # and `%s` counts a leap second into the next minute, as `mktime` does
     assert time.strftime('%s|%-s|%0s', (2024, 1, 1, 23, 59, 60, 0, 1, 0)) == '1704153600|1704153600|1704153600'
 
-# === a time tuple's year is a C int ===
+# === a time tuple's fields use __index__ and narrow like CPython's gettmarg ===
 # Windows CPython's 32-bit C `long` overflows first, with a different message
 if sys.platform != 'win32':
     for _year, _message in [(2**31, 'greater than maximum'), (-(2**31) - 1, 'less than minimum')]:
@@ -183,3 +183,70 @@ if sys.platform != 'win32':
         check(lambda: time.mktime(_tuple), 'OverflowError: signed integer is ' + _message)
         check(lambda: time.asctime(_tuple), 'OverflowError: signed integer is ' + _message)
         check(lambda: time.strftime('%Y', _tuple), 'OverflowError: signed integer is ' + _message)
+    for _bad_field, _message in [(2**31, 'greater than maximum'), (-(2**31) - 1, 'less than minimum')]:
+        _mon_tuple = (2024, _bad_field, 1, 0, 0, 0, 0, 1, -1)
+        check(lambda: time.mktime(_mon_tuple), 'OverflowError: signed integer is ' + _message)
+        check(lambda: time.asctime(_mon_tuple), 'OverflowError: signed integer is ' + _message)
+        check(lambda: time.strftime('%Y', _mon_tuple), 'OverflowError: signed integer is ' + _message)
+        _dst_tuple = (2024, 1, 1, 0, 0, 0, 0, 1, _bad_field)
+        check(lambda: time.mktime(_dst_tuple), 'OverflowError: signed integer is ' + _message)
+        check(lambda: time.asctime(_dst_tuple), 'OverflowError: signed integer is ' + _message)
+        check(lambda: time.strftime('%Y', _dst_tuple), 'OverflowError: signed integer is ' + _message)
+
+
+class _TimeIndex:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+class _BadTimeIndex:
+    def __index__(self) -> float:
+        return 1.5
+
+
+class _RaisingTimeIndex:
+    def __index__(self) -> int:
+        return 1 // 0
+
+
+_idx_tuple = (
+    _TimeIndex(2024),
+    _TimeIndex(1),
+    _TimeIndex(2),
+    _TimeIndex(3),
+    _TimeIndex(4),
+    _TimeIndex(5),
+    _TimeIndex(1),
+    _TimeIndex(2),
+    _TimeIndex(0),
+)
+assert time.strftime('%Y-%m-%d %H:%M:%S %w %j', _idx_tuple) == '2024-01-02 03:04:05 2 002'
+assert time.asctime(_idx_tuple) == 'Tue Jan  2 03:04:05 2024'
+assert time.mktime(_idx_tuple) == time.mktime((2024, 1, 2, 3, 4, 5, 1, 2, 0))
+
+for _huge in [10**30, 2**63, -(2**63) - 1]:
+    for _huge_tuple in [
+        (_huge, 1, 1, 0, 0, 0, 0, 1, -1),
+        (_TimeIndex(_huge), 1, 1, 0, 0, 0, 0, 1, -1),
+        (2024, 1, 1, 0, 0, 0, 0, 1, _huge),
+        (2024, 1, 1, 0, 0, 0, 0, 1, _TimeIndex(_huge)),
+    ]:
+        check(lambda: time.mktime(_huge_tuple), 'OverflowError: Python int too large to convert to C long')
+        check(lambda: time.asctime(_huge_tuple), 'OverflowError: Python int too large to convert to C long')
+        check(lambda: time.strftime('%Y', _huge_tuple), 'OverflowError: Python int too large to convert to C long')
+
+check(
+    lambda: time.strftime('%Y', (2024.0, 1, 1, 0, 0, 0, 0, 1, -1)),
+    "TypeError: 'float' object cannot be interpreted as an integer",
+)
+check(
+    lambda: time.asctime((_BadTimeIndex(), 1, 1, 0, 0, 0, 0, 1, -1)),
+    'TypeError: _BadTimeIndex.__index__() must return an int, not float',
+)
+check(
+    lambda: time.mktime((_RaisingTimeIndex(), 1, 1, 0, 0, 0, 0, 1, -1)),
+    'ZeroDivisionError: division by zero',
+)

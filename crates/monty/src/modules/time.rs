@@ -7,7 +7,7 @@
 //! sleeps. The conversion functions and the zone constants read the session zone.
 //! See `limitations/time.md` for CPython divergences.
 
-use std::{borrow::Cow, time::Duration};
+use std::{array, borrow::Cow, time::Duration};
 
 use jiff::{
     SignedDuration,
@@ -17,11 +17,13 @@ use monty_types::{
     MontyTimeZone, OsFunctionCall, ProcessTime, ResourceTracker, SandboxTimeZone, SleepError, SleepMode, TimeCaller,
     local_wall_clock, sleep_duration, unix_seconds,
 };
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::{
     args::{ArgValues, FromArgs},
     bytecode::{CallResult, VM},
+    defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunResult},
     heap::{DropWithContext, HeapReadOutput},
     intern::StaticStrings,
@@ -802,41 +804,74 @@ fn time_fields(value: &Value, name: &str, vm: &mut VM<'_>) -> RunResult<TimeFiel
 
 /// The nine core integers of a time tuple, plus the zone an 11-field
 /// `struct_time` carries. Rejects anything else with CPython's wording.
-fn time_tuple_parts(value: &Value, name: &str, vm: &VM<'_>) -> RunResult<([i64; 9], Option<MontyTimeZone>)> {
-    let read = value.read_heap(vm);
-    let items = match &read {
-        Some(HeapReadOutput::Tuple(tuple)) => tuple.get(vm.heap).as_slice(),
-        Some(HeapReadOutput::NamedTuple(tuple)) => tuple.get(vm.heap).items(),
+fn time_tuple_parts(value: &Value, name: &str, vm: &mut VM<'_>) -> RunResult<([i64; 9], Option<MontyTimeZone>)> {
+    let (items, zone): ([Value; 9], Option<MontyTimeZone>) = match value {
+        Value::Ref(id) => match vm.heap.read(*id) {
+            HeapReadOutput::Tuple(tuple) => {
+                if !matches!(tuple.get(vm.heap).as_slice().len(), 9 | 11) {
+                    return Err(ExcType::illegal_time_tuple(name));
+                }
+                (array::from_fn(|i| tuple.clone_item(i, vm)), None)
+            }
+            HeapReadOutput::NamedTuple(tuple) => {
+                if !matches!(tuple.get(vm.heap).items().len(), 9 | 11) {
+                    return Err(ExcType::illegal_time_tuple(name));
+                }
+                // Only Monty's own `struct_time` has the two zone fields; a zone-less one
+                // (from `strptime`) leaves them `None` and falls back to the session zone.
+                let zone = match tuple.get(vm.heap).items().get(9..11) {
+                    Some([Value::Int(offset_seconds), name]) => {
+                        i32::try_from(*offset_seconds).ok().map(|offset_seconds| MontyTimeZone {
+                            offset_seconds,
+                            name: name.as_str(vm).map(str::to_owned),
+                        })
+                    }
+                    _ => None,
+                };
+                (array::from_fn(|i| tuple.clone_item(i, vm)), zone)
+            }
+            _ => return Err(ExcType::type_error("Tuple or struct_time argument required".to_owned())),
+        },
         _ => return Err(ExcType::type_error("Tuple or struct_time argument required".to_owned())),
     };
-    if !matches!(items.len(), 9 | 11) {
-        return Err(ExcType::illegal_time_tuple(name));
-    }
+    defer_drop!(items, vm);
     let mut core = [0_i64; 9];
-    for (slot, item) in core.iter_mut().zip(items) {
-        *slot = match item {
-            Value::Int(n) => *n,
-            Value::Bool(b) => i64::from(*b),
-            other => {
-                return Err(ExcType::type_error(format!(
-                    "'{}' object cannot be interpreted as an integer",
-                    other.py_type_name(vm)
-                )));
-            }
-        };
+    for (slot, item) in core.iter_mut().zip(items.iter()) {
+        *slot = i64::from(time_tuple_c_int(item, vm)?);
     }
-    // Only Monty's own `struct_time` has the two zone fields; a zone-less one
-    // (from `strptime`) leaves them `None` and falls back to the session zone.
-    let zone = match items.get(9..11) {
-        Some([Value::Int(offset_seconds), name]) => {
-            i32::try_from(*offset_seconds).ok().map(|offset_seconds| MontyTimeZone {
-                offset_seconds,
-                name: name.as_str(vm).map(str::to_owned),
-            })
-        }
-        _ => None,
-    };
     Ok((core, zone))
+}
+
+/// Converts one time-tuple element through `__index__` to a C `int`, matching
+/// CPython's `gettmarg` (`PyLong_AsLong` followed by narrowing to `int`).
+fn time_tuple_c_int(item: &Value, vm: &mut VM<'_>) -> RunResult<i32> {
+    let narrow_i64 = |n: i64| i32::try_from(n).map_err(|_| ExcType::overflow_signed_c_int(n));
+    let narrow_big = |big: &BigInt| {
+        if let Ok(n) = i32::try_from(big) {
+            Ok(n)
+        } else if let Some(n) = big.to_i64() {
+            narrow_i64(n)
+        } else {
+            Err(ExcType::overflow_c_long())
+        }
+    };
+    match item {
+        Value::Int(n) => narrow_i64(*n),
+        Value::Bool(b) => Ok(i32::from(*b)),
+        _ if let Some(big) = item.as_long_int(vm) => narrow_big(big),
+        _ => {
+            let index = item
+                .py_index_impl_sync(vm)?
+                .ok_or_else(|| ExcType::type_error_not_integer(&item.py_type_name(vm)))?;
+            defer_drop!(index, vm);
+            match index {
+                Value::Int(n) => narrow_i64(*n),
+                Value::Bool(b) => Ok(i32::from(*b)),
+                _ if let Some(big) = index.as_long_int(vm) => narrow_big(big),
+                other => Err(ExcType::type_error_not_integer(&other.py_type_name(vm))),
+            }
+        }
+    }
 }
 
 /// The wall clock a time tuple's first six fields denote, with CPython's
