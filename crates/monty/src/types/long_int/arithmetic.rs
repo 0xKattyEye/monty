@@ -68,8 +68,10 @@ pub(super) trait IntArithmetic {
             }
         }
         if let Value::Float(rhs) = other {
-            check_float_divisor(self, *rhs, reflected)?;
             let (lhs, rhs) = ordered(self.float()?, *rhs, reflected);
+            if rhs == 0.0 {
+                return Err(ExcType::zero_division().into());
+            }
             Ok(Some(Value::Float(lhs / rhs)))
         } else if let Some(rhs) = integer_value(other, vm) {
             let lhs = self.big();
@@ -93,8 +95,10 @@ pub(super) trait IntArithmetic {
                 None => wide_i128_into_value(i128::from(lhs).div_euclid(i128::from(rhs)), vm.heap),
             }))
         } else if let Value::Float(rhs) = other {
-            check_float_divisor(self, *rhs, reflected)?;
             let (lhs, rhs) = ordered(self.float()?, *rhs, reflected);
+            if rhs == 0.0 {
+                return Err(ExcType::zero_division().into());
+            }
             Ok(Some(Value::Float(py_float_divmod(lhs, rhs).0)))
         } else if let Some(rhs) = integer_value(other, vm) {
             let lhs = self.big();
@@ -123,8 +127,10 @@ pub(super) trait IntArithmetic {
                 None => 0,
             })))
         } else if let Value::Float(rhs) = other {
-            check_float_divisor(self, *rhs, reflected)?;
             let (lhs, rhs) = ordered(self.float()?, *rhs, reflected);
+            if rhs == 0.0 {
+                return Err(ExcType::zero_division().into());
+            }
             Ok(Some(Value::Float(py_float_mod(lhs, rhs))))
         } else if let Some(rhs) = integer_value(other, vm) {
             let lhs = self.big();
@@ -144,7 +150,6 @@ pub(super) trait IntArithmetic {
             let (lhs, rhs) = ordered(lhs, rhs, reflected);
             int_divmod_tuple(lhs, rhs, vm.heap).map(Some)
         } else if let Value::Float(rhs) = other {
-            check_float_divisor(self, *rhs, reflected)?;
             let (lhs, rhs) = ordered(self.float()?, *rhs, reflected);
             float_divmod_tuple(lhs, rhs, vm.heap).map(Some)
         } else if let Some(rhs) = integer_value(other, vm) {
@@ -370,20 +375,6 @@ pub(crate) fn float_binary(
     };
     let (lhs, rhs) = ordered(lhs, rhs, reflected);
     operation(lhs, rhs).map(Some)
-}
-
-/// Rejects a zero divisor before a potentially overflowing integer-to-float conversion.
-fn check_float_divisor(lhs: &(impl IntArithmetic + ?Sized), rhs: f64, reflected: bool) -> RunResult<()> {
-    let zero = if reflected {
-        lhs.small().map_or_else(|| lhs.big().is_zero(), |value| value == 0)
-    } else {
-        rhs == 0.0
-    };
-    if zero {
-        Err(ExcType::zero_division().into())
-    } else {
-        Ok(())
-    }
 }
 
 /// Extracts small integer operands without allocating or invoking `__index__`.
